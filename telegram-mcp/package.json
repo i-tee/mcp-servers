@@ -1,0 +1,35 @@
+{
+  "name": "telegram-mcp",
+  "version": "0.1.0",
+  "description": "Read-only remote MCP server for your own Telegram account (MTProto, GramJS) with a chat whitelist",
+  "type": "module",
+  "private": true,
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "login": "node dist/login.js",
+    "chats": "node dist/list-chats.js",
+    "dev": "tsx watch src/index.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "big-integer": "^1.6.52",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "telegram": "2.26.22",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

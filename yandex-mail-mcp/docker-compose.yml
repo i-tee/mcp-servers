@@ -1,0 +1,24 @@
+services:
+  yandex-mail-mcp:
+    build: .
+    container_name: yandex-mail-mcp
+    restart: unless-stopped
+    env_file: .env
+    # Only localhost: the outside world reaches it through Caddy (TLS).
+    ports:
+      - "127.0.0.1:3917:3000"
+    volumes:
+      - oauth-data:/data   # OAuth clients + token hashes, survives restarts
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  oauth-data:

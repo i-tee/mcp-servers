@@ -1,0 +1,71 @@
+# Both MCP servers on one host, next to an existing project (e.g. Prism), without touching it.
+#
+# Layout on the server:
+#   /opt/mcp/
+#     docker-compose.yml   <- this file
+#     Caddyfile            <- deploy/Caddyfile.combined (only for variant B, own Caddy)
+#     yandex-mail-mcp/     <- code + .env
+#     telegram-mcp/        <- code + .env
+#
+# Variant A (a reverse proxy already serves 80/443 on this host, e.g. Prism's nginx/Caddy):
+#   docker compose up -d --build                 # starts only the two MCP servers
+#   then add two site blocks to the existing proxy (Caddyfile.combined or nginx.example.conf).
+# Variant B (nothing listens on 80/443):
+#   docker compose --profile caddy up -d --build # also starts our own Caddy with TLS
+#
+# The project name "mcp" keeps containers, volumes and networks separate from other compose projects.
+name: mcp
+
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  mem_limit: 256m
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  yandex-mail-mcp:
+    <<: *hardening
+    build: ./yandex-mail-mcp
+    container_name: mcp-yandex-mail
+    env_file: ./yandex-mail-mcp/.env
+    # Bound to localhost only: reachable from the host's reverse proxy, never from the internet directly.
+    ports:
+      - "127.0.0.1:3917:3000"
+    volumes:
+      - yandex-oauth:/data
+
+  telegram-mcp:
+    <<: *hardening
+    build: ./telegram-mcp
+    container_name: mcp-telegram
+    env_file: ./telegram-mcp/.env
+    ports:
+      - "127.0.0.1:3918:3000"
+    volumes:
+      - telegram-oauth:/data
+
+  # Variant B only. Host networking keeps the real client IP (needed for the Anthropic IP allowlist)
+  # and lets Caddy reach 127.0.0.1:3917/3918. It needs ports 80 and 443 free on the host.
+  caddy:
+    image: caddy:2
+    profiles: ["caddy"]
+    container_name: mcp-caddy
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  yandex-oauth:
+  telegram-oauth:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.log
+.env
+.env.*
+!.env.example
+*.session
+
+# Внутренние заметки: адрес сервера, учётки, соседний проект – не для публичного репо
+CLAUDE.md
+HANDOFF.md
+JOURNAL.md

@@ -1,0 +1,26 @@
+# Standalone run of the Telegram server only. To run it next to yandex-mail-mcp behind one Caddy,
+# use deploy/docker-compose.combined.yml instead (README, "Деплой").
+services:
+  telegram-mcp:
+    build: .
+    container_name: telegram-mcp
+    restart: unless-stopped
+    env_file: .env
+    # Only localhost: the outside world reaches it through the reverse proxy (TLS).
+    ports:
+      - "127.0.0.1:3918:3000"
+    volumes:
+      - oauth-data:/data   # OAuth clients + token hashes (never the Telegram session)
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  oauth-data:

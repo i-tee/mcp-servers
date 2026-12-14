@@ -1,0 +1,27 @@
+# Two subdomains, one per MCP server. Point both DNS A records to the VDS first.
+# Subdomains (not paths) because each server has its own OAuth discovery at /.well-known/*.
+#
+# Variant A: paste these two blocks into the existing Caddyfile and reload Caddy.
+# Variant B: this file is mounted into the mcp-caddy container as is.
+#
+# Everything except the two pages your browser opens during sign-in (/authorize, /oauth/consent)
+# is reachable only from Anthropic's outbound IPs: https://platform.claude.com/docs/en/api/ip-addresses
+
+(mcp_common) {
+	encode zstd gzip
+	@not_anthropic {
+		not remote_ip 160.79.104.0/21 153.61.208.0/20
+		not path /authorize /oauth/consent
+	}
+	respond @not_anthropic 404
+}
+
+mail-mcp.example.com {
+	import mcp_common
+	reverse_proxy 127.0.0.1:3917
+}
+
+tg-mcp.example.com {
+	import mcp_common
+	reverse_proxy 127.0.0.1:3918
+}

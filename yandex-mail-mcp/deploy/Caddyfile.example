@@ -1,0 +1,35 @@
+# Add ONE of these site blocks to your Caddyfile, then: sudo systemctl reload caddy
+# (or `docker exec caddy caddy reload --config /etc/caddy/Caddyfile` if Caddy runs in Docker).
+# Caddy gets the TLS certificate automatically; the DNS A record must point to the VDS first.
+
+# --- Variant A: AUTH_MODE=oauth (recommended) ---
+mail-mcp.example.com {
+	encode zstd gzip
+
+	# Optional hardening: everything except the two pages your browser opens during
+	# sign-in (/authorize and /oauth/consent) is reachable only from Anthropic's outbound IPs.
+	# Source: https://platform.claude.com/docs/en/api/ip-addresses
+	@not_anthropic {
+		not remote_ip 160.79.104.0/21 153.61.208.0/20
+		not path /authorize /oauth/consent
+	}
+	respond @not_anthropic 404
+
+	reverse_proxy 127.0.0.1:3917
+}
+
+# --- Variant B: AUTH_MODE=path (simpler, weaker) ---
+# mail-mcp.example.com {
+# 	@anthropic remote_ip 160.79.104.0/21 153.61.208.0/20
+# 	handle @anthropic {
+# 		reverse_proxy 127.0.0.1:3917
+# 	}
+# 	respond 404
+# 	log {
+# 		# The secret is part of the URL: keep it out of access logs.
+# 		output discard
+# 	}
+# }
+
+# If Caddy itself runs in Docker, use the container name instead of 127.0.0.1:3917,
+# e.g. `reverse_proxy yandex-mail-mcp:3000`, and put both containers on one Docker network.
