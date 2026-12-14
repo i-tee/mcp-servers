@@ -1,0 +1,78 @@
+# Both read-only MCP servers plus our own Caddy (TLS, Anthropic IP filter) on one host.
+#
+# Server layout (/opt/mcp = this repository):
+#   /opt/mcp/deploy/docker-compose.yml   <- this file
+#   /opt/mcp/deploy/Caddyfile
+#   /opt/mcp/yandex-mail-mcp/.env        <- secrets, chmod 600, never in git
+#   /opt/mcp/telegram-mcp/.env           <- secrets, chmod 600, never in git
+#
+#   cd /opt/mcp/deploy && docker compose up -d --build
+#
+# Project name "mcp": containers, volumes and networks stay apart from other projects on the host.
+name: mcp
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+x-hardening: &hardening
+  restart: unless-stopped
+  # tini as PID 1: forwards SIGTERM, so `docker compose stop` is quick and clean
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  mem_limit: 256m
+  logging: *logging
+
+services:
+  yandex-mail-mcp:
+    <<: *hardening
+    build: ../yandex-mail-mcp
+    container_name: mcp-yandex-mail
+    env_file: ../yandex-mail-mcp/.env
+    # Localhost only: the internet reaches it through Caddy.
+    ports:
+      - "127.0.0.1:3917:3000"
+    volumes:
+      - yandex-oauth:/data
+
+  telegram-mcp:
+    <<: *hardening
+    build: ../telegram-mcp
+    container_name: mcp-telegram
+    env_file: ../telegram-mcp/.env
+    ports:
+      - "127.0.0.1:3918:3000"
+    volumes:
+      - telegram-oauth:/data
+
+  # Host networking keeps the real client IP (needed for the Anthropic IP filter)
+  # and lets Caddy reach 127.0.0.1:3917/3918. Needs ports 80 and 443 free on the host.
+  caddy:
+    image: caddy:2
+    container_name: mcp-caddy
+    restart: unless-stopped
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    logging: *logging
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - yandex-mail-mcp
+      - telegram-mcp
+
+volumes:
+  yandex-oauth:
+  telegram-oauth:
+  caddy-data:
+  caddy-config:

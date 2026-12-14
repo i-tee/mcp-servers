@@ -1,0 +1,41 @@
+# One subdomain per MCP server: each has its own OAuth discovery at /.well-known/*.
+# Everything except the two pages the owner's browser opens during sign-in
+# (/authorize, /oauth/consent) is reachable only from Anthropic's outbound IPs:
+# https://platform.claude.com/docs/en/api/ip-addresses
+
+(mcp_common) {
+	encode zstd gzip
+
+	# Access log as JSON to stdout (docker logs mcp-caddy). Caddy redacts Authorization by default.
+	# remote_ip here must be the real client IP, not 10.x/172.x: the filter below depends on it.
+	log {
+		output stdout
+		format json
+	}
+
+	header {
+		# The consent page asks for the owner password: never let another site frame it
+		X-Frame-Options DENY
+		Content-Security-Policy "frame-ancestors 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	@not_anthropic {
+		not remote_ip 160.79.104.0/21 153.61.208.0/20
+		not path /authorize /oauth/consent
+	}
+	respond @not_anthropic 404
+}
+
+mail-mcp.xab.su {
+	import mcp_common
+	reverse_proxy 127.0.0.1:3917
+}
+
+tg-mcp.xab.su {
+	import mcp_common
+	reverse_proxy 127.0.0.1:3918
+}
