@@ -27,7 +27,7 @@ import {
   InvalidGrantError,
   InvalidTokenError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import type { Config } from './config.js';
+import { describeWhitelist, type Config } from './config.js';
 
 const SCOPE = 'telegram.read';
 const CODE_TTL_MS = 5 * 60_000;
@@ -176,7 +176,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
 .box{border:1px solid #ccc;border-radius:10px;padding:20px}input,button{font:inherit;padding:8px;width:100%;box-sizing:border-box;margin-top:8px}
 .err{color:#b00020}.muted{color:#666;font-size:14px}</style></head><body><div class="box">
 <h2>Разрешить чтение Telegram?</h2>
-<p><b>${esc(name)}</b> запрашивает доступ <b>только на чтение</b> к разрешённым чатам твоего Telegram (${this.cfg.telegram.allowedChats.length} шт.).</p>
+<p><b>${esc(name)}</b> запрашивает доступ <b>только на чтение</b> к разрешённым чатам твоего Telegram (${esc(describeWhitelist(this.cfg.telegram.allowedChats, this.cfg.telegram.excludedChats))}).</p>
 <p class="muted">Код вернётся на: <b>${esc(host)}</b>. Если это не claude.ai, нажми «Отклонить».</p>
 ${error ? `<p class="err">${esc(error)}</p>` : ''}
 <form method="post" action="/oauth/consent" autocomplete="off">

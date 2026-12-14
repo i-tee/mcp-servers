@@ -15,6 +15,8 @@ const boris = new Api.User({ id: bigInt(222), firstName: 'Boris', lastName: 'Tes
 const stranger = new Api.User({ id: bigInt(444), firstName: 'Stranger', accessHash: bigInt(44) });
 const prism = new Api.Channel({ id: bigInt(333), title: 'Prism team', megagroup: true, accessHash: bigInt(33), photo: new Api.ChatPhotoEmpty(), date: T0 });
 const family = new Api.Chat({ id: bigInt(555), title: 'Family', participantsCount: 3, date: T0, version: 1, photo: new Api.ChatPhotoEmpty() });
+const news = new Api.Channel({ id: bigInt(666), title: 'News', broadcast: true, accessHash: bigInt(66), photo: new Api.ChatPhotoEmpty(), date: T0 });
+const alertsBot = new Api.User({ id: bigInt(777), bot: true, firstName: 'Alerts', username: 'alerts_bot', accessHash: bigInt(77) });
 // 100 filler dialogs so the whitelist resolution has to page (DialogsSlice -> second page)
 const fillers = Array.from({ length: 100 }, (_, i) => new Api.User({ id: bigInt(1000 + i), firstName: `Filler ${i}`, accessHash: bigInt(i) }));
 
@@ -52,12 +54,18 @@ export function createFakeTelegram() {
         if (req.offsetId === 0) {
           const dialogs = fillers.map((u, i) => new Api.Dialog({ peer: new Api.PeerUser({ userId: u.id }), topMessage: 10_000 + i, readInboxMaxId: 0, readOutboxMaxId: 0, unreadCount: 0, unreadMentionsCount: 0, unreadReactionsCount: 0, notifySettings: new Api.PeerNotifySettings({}) }));
           const messages = fillers.map((u, i) => msg({ id: 10_000 + i, peerId: new Api.PeerUser({ userId: u.id }), date: T0 - i, message: '' }));
-          return new Api.messages.DialogsSlice({ count: 103, dialogs, messages, chats: [], users: fillers });
+          return new Api.messages.DialogsSlice({ count: 105, dialogs: dialogs.slice(0, req.limit), messages, chats: [], users: fillers });
         }
         if (req.offsetId !== 10_099) throw new Error(`bad paging offsetId ${req.offsetId}`);
-        const peers = [new Api.PeerChannel({ channelId: bigInt(333) }), new Api.PeerUser({ userId: bigInt(444) }), new Api.PeerChat({ chatId: bigInt(555) })];
+        const peers = [
+          new Api.PeerChannel({ channelId: bigInt(333) }),
+          new Api.PeerUser({ userId: bigInt(444) }),
+          new Api.PeerChat({ chatId: bigInt(555) }),
+          new Api.PeerChannel({ channelId: bigInt(666) }),
+          new Api.PeerUser({ userId: bigInt(777) }),
+        ];
         const dialogs = peers.map((peer) => new Api.Dialog({ peer, topMessage: 1, readInboxMaxId: 0, readOutboxMaxId: 0, unreadCount: 0, unreadMentionsCount: 0, unreadReactionsCount: 0, notifySettings: new Api.PeerNotifySettings({}) }));
-        return new Api.messages.Dialogs({ dialogs, messages: [], chats: [prism, family], users: [stranger] });
+        return new Api.messages.Dialogs({ dialogs: dialogs.slice(0, req.limit), messages: [], chats: [prism, family, news], users: [stranger, alertsBot] });
       }
       case 'messages.GetHistory': {
         const peer = req.peer.className;

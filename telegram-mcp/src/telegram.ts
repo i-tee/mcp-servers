@@ -8,15 +8,15 @@ import bigInt from 'big-integer';
 import { Api, TelegramClient } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
 import { Logger, LogLevel } from 'telegram/extensions/Logger.js';
-import type { Limits, TelegramApiConfig } from './config.js';
+import { DEFAULT_RECENT_TYPES, recentLimit, type ChatPolicy, type ChatType, type Limits, type TelegramApiConfig } from './config.js';
 import { installReadOnlyGuard } from './readonly-guard.js';
+
+export type { ChatType };
 
 /** The only thing the reader needs from GramJS. Tests pass a fake. */
 export interface Invoker {
   invoke<R extends Api.AnyRequest>(request: R): Promise<R['__response']>;
 }
-
-export type ChatType = 'self' | 'user' | 'bot' | 'group' | 'supergroup' | 'channel';
 
 export interface AllowedChat {
   /** Marked id as Telegram clients show it: user 123, basic group -456, channel/supergroup -100789. */
@@ -245,27 +245,69 @@ export class ChatNotAllowedError extends Error {
 }
 
 const RETRY_UNRESOLVED_MS = 10 * 60_000;
+/** recent:N follows the dialog list: a chat that became active shows up, one that sank drops out. */
+export const RECENT_REFRESH_MS = 10 * 60_000;
+/** After a failed refresh the previous set stays in use and the next attempt comes this much later. */
+const REFRESH_RETRY_MS = 60_000;
 
 export class TelegramReader {
   private chats: AllowedChat[] = [];
   private unresolved: string[] = [];
   private resolvedAt = 0;
   private resolving?: Promise<void>;
+  private readonly recent: number;
+  private readonly explicit: string[];
+  private readonly excluded: string[];
+  private readonly recentTypes: Set<ChatType>;
 
   constructor(
     private readonly tg: Invoker,
-    private readonly allowed: string[],
+    allowed: string[],
     private readonly limits: Limits,
-  ) {}
+    policy: Partial<ChatPolicy> = {},
+  ) {
+    this.recent = recentLimit(allowed);
+    this.explicit = allowed.filter((a) => !a.toLowerCase().startsWith('recent:'));
+    this.excluded = policy.excludedChats ?? [];
+    this.recentTypes = new Set(policy.recentTypes ?? DEFAULT_RECENT_TYPES);
+  }
 
-  /** Turn whitelist entries into peers with access hashes. Retries unresolved entries at most every 10 min. */
+  /** True if the chat matches a TG_EXCLUDED_CHATS entry (by marked id, @username or "me"). */
+  private isExcluded(chat: AllowedChat): boolean {
+    return this.excluded.some(
+      (e) =>
+        e === chat.id ||
+        (e === 'me' && chat.type === 'self') ||
+        (e.startsWith('@') && !!chat.username && e === `@${chat.username.toLowerCase()}`),
+    );
+  }
+
+  /**
+   * Turn whitelist entries into peers with access hashes. Unresolved entries are retried at most every
+   * 10 min; with recent:N the whole set is rebuilt every 10 min.
+   */
   async ensureResolved(): Promise<void> {
-    const stale = this.resolvedAt === 0 || (this.unresolved.length > 0 && Date.now() - this.resolvedAt > RETRY_UNRESOLVED_MS);
+    const age = Date.now() - this.resolvedAt;
+    const stale =
+      this.resolvedAt === 0 ||
+      (this.recent > 0 && age > RECENT_REFRESH_MS) ||
+      (this.unresolved.length > 0 && age > RETRY_UNRESOLVED_MS);
     if (!stale) return;
-    this.resolving ??= this.resolve().finally(() => {
+    this.resolving ??= this.refresh().finally(() => {
       this.resolving = undefined;
     });
     await this.resolving;
+  }
+
+  private async refresh(): Promise<void> {
+    try {
+      await this.resolve();
+    } catch (err) {
+      // First resolution has nothing to fall back to. Later ones keep the previous set for a while.
+      if (this.resolvedAt === 0) throw err;
+      console.error(`telegram: refreshing the chat list failed, keeping the previous ${this.chats.length} chat(s)`);
+      this.resolvedAt = Date.now() - Math.max(RECENT_REFRESH_MS, RETRY_UNRESOLVED_MS) + REFRESH_RETRY_MS;
+    }
   }
 
   private async resolve(): Promise<void> {
@@ -273,7 +315,7 @@ export class TelegramReader {
     const missing: string[] = [];
     const numeric: string[] = [];
 
-    for (const entry of this.allowed) {
+    for (const entry of this.explicit) {
       if (entry === 'me') {
         const users = (await this.tg.invoke(new Api.users.GetUsers({ id: [new Api.InputUserSelf()] }))) as AnyObj[];
         const ents = new Entities({ users });
@@ -294,26 +336,49 @@ export class TelegramReader {
       }
     }
 
-    // Numeric ids need an access hash, which only comes with the dialog list. Page through it.
-    if (numeric.length) {
-      const want = new Set(numeric);
-      for await (const chat of iterDialogs(this.tg, this.limits.maxDialogScan)) {
+    // Numeric ids need an access hash, which only comes with the dialog list, and recent:N is the head
+    // of that list. One pass over the dialogs serves both.
+    const want = new Set(numeric);
+    const scan = Math.max(this.recent, want.size ? this.limits.maxDialogScan : 0);
+    if (scan > 0) {
+      let position = 0;
+      for await (const chat of iterDialogs(this.tg, scan)) {
         if (want.delete(chat.id)) found.set(chat.id, { ...chat, allowedAs: chat.id });
-        if (!want.size) break;
+        else if (position < this.recent && this.recentTypes.has(chat.type) && !found.has(chat.id)) {
+          found.set(chat.id, { ...chat, allowedAs: `recent:${this.recent}` });
+        }
+        position += 1;
+        if (!want.size && position >= this.recent) break;
       }
       missing.push(...want);
     }
 
-    this.chats = [...found.values()];
-    this.unresolved = missing;
+    // The blacklist wins over everything, explicit entries included.
+    this.chats = [...found.values()].filter((c) => !this.isExcluded(c));
+    // An excluded explicit entry is not "missing": it is hidden on purpose.
+    this.unresolved = missing.filter((m) => !this.excluded.includes(m));
     this.resolvedAt = Date.now();
   }
 
-  async listChats(): Promise<{ chats: Omit<AllowedChat, 'inputPeer'>[]; not_found: string[] }> {
+  async listChats(): Promise<{
+    chats: Omit<AllowedChat, 'inputPeer'>[];
+    not_found: string[];
+    recent?: { limit: number; types: ChatType[]; excluded: number; refreshed_at: string };
+  }> {
     await this.ensureResolved();
     return {
       chats: this.chats.map(({ inputPeer: _p, ...rest }) => rest),
       not_found: this.unresolved,
+      ...(this.recent
+        ? {
+            recent: {
+              limit: this.recent,
+              types: [...this.recentTypes],
+              excluded: this.excluded.length,
+              refreshed_at: new Date(this.resolvedAt).toISOString(),
+            },
+          }
+        : {}),
     };
   }
 
@@ -324,7 +389,8 @@ export class TelegramReader {
     const chat = this.chats.find(
       (c) =>
         c.id === r ||
-        c.allowedAs.toLowerCase() === r ||
+        // "recent:N" names a whole set, not one chat
+        (!c.allowedAs.startsWith('recent:') && c.allowedAs.toLowerCase() === r) ||
         (c.username && `@${c.username.toLowerCase()}` === r) ||
         (c.username && c.username.toLowerCase() === r) ||
         (r === 'me' && c.type === 'self'),
@@ -394,7 +460,11 @@ export class TelegramReader {
 
   /** Full-text search with messages.Search, only inside whitelisted chats (never SearchGlobal). */
   async search(args: { query: string; chat?: string; limit: number; since?: Date; before?: Date }) {
-    const targets = args.chat ? [await this.findChat(args.chat)] : (await this.ensureResolved(), this.chats);
+    // One messages.Search per chat: across all chats only the first maxSearchChats (the list is newest
+    // first for recent:N), so recent:200 does not fire 200 requests and hit Telegram's rate limit.
+    const all = args.chat ? [await this.findChat(args.chat)] : (await this.ensureResolved(), this.chats);
+    const targets = all.slice(0, this.limits.maxSearchChats);
+    const skipped = all.length - targets.length;
     const limit = Math.min(args.limit, this.limits.maxMessages);
     const results: MessageOut[] = [];
     const errors: { chat: string; error: string }[] = [];
@@ -422,6 +492,17 @@ export class TelegramReader {
       }
     }
     results.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
-    return { total: Math.min(results.length, limit), messages: results.slice(0, limit), ...(errors.length ? { errors } : {}) };
+    return {
+      total: Math.min(results.length, limit),
+      messages: results.slice(0, limit),
+      ...(skipped > 0
+        ? {
+            searched_chats: targets.length,
+            skipped_chats: skipped,
+            note: `Searched only the first ${targets.length} of ${all.length} allowed chats. Pass "chat" to search an older one.`,
+          }
+        : {}),
+      ...(errors.length ? { errors } : {}),
+    };
   }
 }

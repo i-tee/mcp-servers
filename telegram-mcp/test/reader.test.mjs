@@ -9,7 +9,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { TelegramReader, ChatNotAllowedError } = await import(path.join(root, 'dist/telegram.js'));
 const { parseAllowedChats } = await import(path.join(root, 'dist/config.js'));
 
-const limits = { maxMessages: 100, maxTextChars: 4000, floodSleepMaxSec: 10, maxDialogScan: 1000 };
+const limits = { maxMessages: 100, maxTextChars: 4000, floodSleepMaxSec: 10, maxDialogScan: 1000, maxSearchChats: 30 };
 const make = () => {
   const fake = createFakeTelegram();
   return { fake, reader: new TelegramReader(fake, parseAllowedChats(WHITELIST.join(',')), limits) };
@@ -94,4 +94,129 @@ test('search: per chat and across whitelisted chats only, never SearchGlobal', a
 
   const dated = await reader.search({ query: 'промпт', limit: 10, since: new Date('2026-12-10T10:01:00Z') });
   assert.deepEqual(dated.messages.map((m) => m.id), [2]);
+});
+
+// ---------- recent:N + blacklist ----------------------------------------------------------
+
+const { parseExcludedChats, parseRecentTypes, describeWhitelist } = await import(path.join(root, 'dist/config.js'));
+const { RECENT_REFRESH_MS } = await import(path.join(root, 'dist/telegram.js'));
+const FILLER_IDS = Array.from({ length: 100 }, (_, i) => String(1000 + i));
+
+const makeWith = (allowed, policy = {}, fake = createFakeTelegram()) => ({
+  fake,
+  reader: new TelegramReader(fake, parseAllowedChats(allowed), limits, policy),
+});
+
+test('config: recent:N, blacklist and chat types are validated', () => {
+  assert.deepEqual(parseAllowedChats('Recent:200, me'), ['recent:200', 'me']);
+  for (const bad of ['recent:0', 'recent:2001', 'recent:', 'recent:10,recent:20', 'recent:-5']) {
+    assert.throws(() => parseAllowedChats(bad), /TG_ALLOWED_CHATS/, bad);
+  }
+  assert.deepEqual(parseExcludedChats(' -100333, @Bank_Bot ,'), ['-100333', '@bank_bot']);
+  assert.throws(() => parseExcludedChats('recent:5'), /TG_EXCLUDED_CHATS/);
+  assert.deepEqual(parseRecentTypes('User, BOT'), ['user', 'bot']);
+  assert.throws(() => parseRecentTypes('user,robot'), /TG_RECENT_TYPES/);
+  assert.throws(() => parseRecentTypes(' , '), /TG_RECENT_TYPES/);
+  assert.equal(describeWhitelist(['recent:200'], ['1', '2']), 'последние 200 чатов, кроме 2 исключённых');
+  assert.equal(describeWhitelist(['me', '-5'], []), '2 чат(ов) из списка');
+});
+
+test('recent:N takes the head of the dialog list, bots in, channels out, blacklist wins', async () => {
+  const { reader, fake } = makeWith('recent:105,me', { excludedChats: parseExcludedChats('444,-555') });
+  const { chats, not_found, recent } = await reader.listChats();
+  const ids = chats.map((c) => c.id);
+  assert.deepEqual(ids, ['111', ...FILLER_IDS, '-100333', '777']);
+  assert.equal(chats.find((c) => c.id === '777').type, 'bot', 'bots are in by default');
+  assert.ok(!ids.includes('-100666'), 'broadcast channels are out by default');
+  assert.ok(!ids.includes('444') && !ids.includes('-555'), 'blacklisted chats are hidden');
+  assert.deepEqual(not_found, []);
+  assert.equal(recent.limit, 105);
+  assert.equal(recent.excluded, 2);
+  assert.ok(!recent.types.includes('channel'));
+  assert.equal(fake.calls.filter((c) => c === 'messages.GetDialogs').length, 2);
+
+  // Hidden chats are refused without a request, and "recent:105" is not a chat name.
+  const before = fake.calls.length;
+  for (const ref of ['444', '-555', '-100666', 'recent:105']) {
+    await assert.rejects(reader.getMessages({ chat: ref, limit: 5 }), ChatNotAllowedError, ref);
+  }
+  assert.equal(fake.calls.length, before);
+  // A recent chat is readable like an explicit one.
+  const group = await reader.getMessages({ chat: '-100333', limit: 5 });
+  assert.equal(group.messages[0].text, 'Деплой призмы в понедельник');
+});
+
+test('recent:N stops early and honours TG_RECENT_TYPES', async () => {
+  const small = makeWith('recent:50');
+  const { chats } = await small.reader.listChats();
+  assert.deepEqual(chats.map((c) => c.id), FILLER_IDS.slice(0, 50));
+  assert.equal(small.fake.calls.filter((c) => c === 'messages.GetDialogs').length, 1, 'one page is enough');
+
+  const typed = makeWith('recent:105', { recentTypes: parseRecentTypes('channel,group') });
+  const t = await typed.reader.listChats();
+  assert.deepEqual(t.chats.map((c) => c.id), ['-555', '-100666']);
+});
+
+test('blacklist also hides explicit entries, and they are not reported as missing', async () => {
+  const { reader, fake } = makeWith('me,-555,@Boris_Test', { excludedChats: parseExcludedChats('-555,@boris_test') });
+  const { chats, not_found } = await reader.listChats();
+  assert.deepEqual(chats.map((c) => c.id), ['111']);
+  assert.deepEqual(not_found, []);
+  const before = fake.calls.length;
+  await assert.rejects(reader.search({ query: 'x', chat: '@boris_test', limit: 5 }), ChatNotAllowedError);
+  assert.equal(fake.calls.length, before);
+
+  const noMe = makeWith('recent:105', { excludedChats: ['me'] });
+  await noMe.reader.listChats(); // fake has no self dialog; "me" exclusion must simply not break anything
+});
+
+test('recent:N is re-read every 10 minutes; a failed refresh keeps the previous set', async () => {
+  const base = createFakeTelegram();
+  let failing = false;
+  const fake = { calls: base.calls, invoke: (req) => (failing ? Promise.reject(new Error('network down')) : base.invoke(req)) };
+  const { reader } = makeWith('recent:105', {}, fake);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const first = await reader.listChats();
+    const dialogs = () => base.calls.filter((c) => c === 'messages.GetDialogs').length;
+    assert.equal(dialogs(), 2);
+    now += RECENT_REFRESH_MS - 1000;
+    await reader.listChats();
+    assert.equal(dialogs(), 2, 'still fresh');
+    now += 2000;
+    await reader.listChats();
+    assert.equal(dialogs(), 4, 'refreshed after 10 min');
+
+    failing = true;
+    now += RECENT_REFRESH_MS + 1000;
+    const kept = await reader.listChats();
+    assert.deepEqual(kept.chats.map((c) => c.id), first.chats.map((c) => c.id), 'previous set kept on failure');
+    failing = false;
+    now += 30_000;
+    await reader.listChats();
+    assert.equal(dialogs(), 4, 'no retry storm: waits about a minute');
+    now += 31_000;
+    await reader.listChats();
+    assert.equal(dialogs(), 6, 'retried after a minute');
+  } finally {
+    Date.now = realNow;
+    console.error = origError;
+  }
+});
+
+test('search across recent:N is capped to the newest maxSearchChats chats', async () => {
+  const { reader, fake } = makeWith('recent:105');
+  const r = await reader.search({ query: 'промпт', limit: 10 });
+  assert.equal(fake.calls.filter((c) => c === 'messages.Search').length, 30, 'one request per searched chat, no more');
+  assert.equal(r.searched_chats, 30);
+  assert.equal(r.skipped_chats, 74); // 104 visible (105 dialogs minus the broadcast channel) - 30 searched
+  assert.match(r.note, /Pass "chat"/);
+  // An older chat is still searchable by name.
+  const one = await reader.search({ query: 'промпт', chat: '-100333', limit: 10 });
+  assert.deepEqual(one.messages.map((m) => m.id), [7]);
+  assert.equal(one.skipped_chats, undefined);
 });

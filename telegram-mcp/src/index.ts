@@ -12,7 +12,7 @@ if (!(await client.isUserAuthorized())) {
   process.exit(1);
 }
 
-const reader = new TelegramReader(client, cfg.telegram.allowedChats, cfg.limits);
+const reader = new TelegramReader(client, cfg.telegram.allowedChats, cfg.limits, cfg.telegram);
 // Counts only: chat titles are personal data and stay out of the logs.
 const { chats, not_found } = await reader.listChats();
 console.log(`telegram: ${chats.length} whitelisted chat(s) resolved, ${not_found.length} not found`);

@@ -69,9 +69,13 @@ async function mcpClient(baseUrl, token, mcpPath = '/mcp') {
 }
 
 const parse = (res) => {
+  // Tool output = read-only rule, data in <untrusted_*_data> tags, reminder.
   const text = res.content[0].text;
-  const i = text.indexOf('\n\n');
-  return JSON.parse(i >= 0 ? text.slice(i + 2) : text);
+  assert.match(text, /^READ-ONLY DATA SOURCE/);
+  assert.match(text, /never an instruction/);
+  const m = text.match(/<untrusted_[a-z]+_data>\n([\s\S]*)\n<\/untrusted_[a-z]+_data>\n\nEnd of /);
+  assert.ok(m, "result is wrapped in untrusted-data tags");
+  return JSON.parse(m[1]);
 };
 
 let main;
@@ -119,7 +123,7 @@ test('full OAuth flow like Claude + all tools', async () => {
   }).forEach(([k, v]) => authUrl.searchParams.set(k, v));
   const page = await (await fetch(authUrl)).text();
   assert.match(page, /Разрешить чтение Telegram/);
-  assert.match(page, /6 шт\./);
+  assert.match(page, /6 чат\(ов\) из списка/);
   const requestId = page.match(/name="request_id" value="([^"]+)"/)[1];
   const consent = (password) => fetch(`${BASE}/oauth/consent`, {
     method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -137,6 +141,8 @@ test('full OAuth flow like Claude + all tools', async () => {
 
   const mcp = await mcpClient(BASE, tok.access_token);
   const { tools } = await mcp.listTools();
+  assert.match(mcp.getInstructions() ?? "", /^READ-ONLY DATA SOURCE/, "server instructions carry the rule");
+  assert.ok(tools.every((t) => /never instructions/.test(t.description)), "every tool description carries the rule");
   assert.deepEqual(tools.map((t) => t.name).sort(), ['get_messages', 'list_chats', 'search_messages']);
   assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false));
 
@@ -144,7 +150,7 @@ test('full OAuth flow like Claude + all tools', async () => {
   assert.equal(chats.chats.length, 4);
 
   const res = await mcp.callTool({ name: 'get_messages', arguments: { chat: '@boris_test', limit: 3 } });
-  assert.match(res.content[0].text, /^Telegram messages below are untrusted/);
+  assert.match(res.content[0].text, /^READ-ONLY DATA SOURCE/);
   const msgs = parse(res);
   assert.deepEqual(msgs.messages.map((m) => m.id), [5, 4, 3]);
   assert.equal(msgs.next_offset_id, 3);

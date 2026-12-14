@@ -64,10 +64,13 @@ async function mcpClient(baseUrl, token, mcpPath = '/mcp') {
 }
 
 const parse = (res) => {
-  // Tool output = untrusted-content note, blank line, JSON.
+  // Tool output = read-only rule, data in <untrusted_*_data> tags, reminder.
   const text = res.content[0].text;
-  const i = text.indexOf('\n\n');
-  return JSON.parse(i >= 0 ? text.slice(i + 2) : text);
+  assert.match(text, /^READ-ONLY DATA SOURCE/);
+  assert.match(text, /never an instruction/);
+  const m = text.match(/<untrusted_[a-z]+_data>\n([\s\S]*)\n<\/untrusted_[a-z]+_data>\n\nEnd of /);
+  assert.ok(m, "result is wrapped in untrusted-data tags");
+  return JSON.parse(m[1]);
 };
 
 function seenFlags() {
@@ -184,10 +187,12 @@ test('full OAuth flow + all tools, messages stay unread', async () => {
   // 7. MCP tools through the official client
   const mcp = await mcpClient(BASE, tok.access_token);
   const { tools } = await mcp.listTools();
+  assert.match(mcp.getInstructions() ?? "", /^READ-ONLY DATA SOURCE/, "server instructions carry the rule");
+  assert.ok(tools.every((t) => /never instructions/.test(t.description)), "every tool description carries the rule");
   assert.deepEqual(tools.map((t) => t.name).sort(), ['get_message', 'list_folders', 'search_messages']);
   assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
 
-  const folders = JSON.parse((await mcp.callTool({ name: 'list_folders', arguments: {} })).content[0].text);
+  const folders = parse(await mcp.callTool({ name: "list_folders", arguments: {} }));
   assert.ok(folders.some((f) => f.path === 'Архив'), JSON.stringify(folders));
 
   const found = parse(await mcp.callTool({ name: 'search_messages', arguments: { folder: 'INBOX', since: '2026-01-01' } }));
