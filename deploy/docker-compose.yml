@@ -43,6 +43,7 @@ services:
   telegram-mcp:
     <<: *hardening
     build: ../telegram-mcp
+    image: mcp-telegram-mcp
     container_name: mcp-telegram
     env_file: ../telegram-mcp/.env
     ports:
@@ -50,8 +51,21 @@ services:
     volumes:
       - telegram-oauth:/data
 
+  # Second Telegram account (work, Avicenna): the same image, its own session, whitelist,
+  # owner password and OAuth store. A separate connector in Claude.
+  telegram-avicenna-mcp:
+    <<: *hardening
+    image: mcp-telegram-mcp
+    pull_policy: never # built by the telegram-mcp service above
+    container_name: mcp-telegram-avicenna
+    env_file: ../telegram-mcp/.env.avicenna
+    ports:
+      - "127.0.0.1:3919:3000"
+    volumes:
+      - telegram-avicenna-oauth:/data
+
   # Host networking keeps the real client IP (needed for the Anthropic IP filter)
-  # and lets Caddy reach 127.0.0.1:3917/3918. Needs ports 80 and 443 free on the host.
+  # and lets Caddy reach 127.0.0.1:3917-3919. Needs ports 80 and 443 free on the host.
   caddy:
     image: caddy:2
     container_name: mcp-caddy
@@ -74,5 +88,6 @@ services:
 volumes:
   yandex-oauth:
   telegram-oauth:
+  telegram-avicenna-oauth:
   caddy-data:
   caddy-config:
