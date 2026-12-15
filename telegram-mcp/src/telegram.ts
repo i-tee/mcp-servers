@@ -152,6 +152,10 @@ class Entities {
   }
 }
 
+export const UNSUPPORTED_MEDIA =
+  'not available: this message uses a Telegram feature newer than this server supports, ' +
+  'so Telegram sent neither its text nor its content. It is not empty: open it in the Telegram app';
+
 function describeMedia(media: AnyObj | undefined): string | undefined {
   const k = cls(media);
   if (!k || k === 'MessageMediaEmpty') return undefined;
@@ -189,6 +193,10 @@ function describeMedia(media: AnyObj | undefined): string | undefined {
       return `place: ${media!.title ?? ''}`;
     case 'MessageMediaContact':
       return `contact: ${[media!.firstName, media!.lastName].filter(Boolean).join(' ')}`; // phone number left out
+    case 'MessageMediaUnsupported':
+      // Telegram sends this when the message uses a feature newer than our API layer: the text is not in
+      // the response at all (message is ""), so there is nothing to extract. Say so plainly.
+      return UNSUPPORTED_MEDIA;
     case 'MessageMediaPoll': {
       const q = media!.poll?.question;
       return `poll: ${typeof q === 'string' ? q : (q?.text ?? '')}`;

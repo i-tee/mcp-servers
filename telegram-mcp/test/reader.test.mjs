@@ -220,3 +220,31 @@ test('search across recent:N is capped to the newest maxSearchChats chats', asyn
   assert.deepEqual(one.messages.map((m) => m.id), [7]);
   assert.equal(one.skipped_chats, undefined);
 });
+
+test('a message Telegram sends as MessageMediaUnsupported is described, not shown as empty', async () => {
+  const { Api } = await import('telegram');
+  const bigInt = (await import('big-integer')).default;
+  const { UNSUPPORTED_MEDIA } = await import(path.join(root, 'dist/telegram.js'));
+  const base = createFakeTelegram();
+  const peerId = new Api.PeerUser({ userId: bigInt(222) });
+  const fake = {
+    calls: base.calls,
+    invoke: async (req) => {
+      if (req.className !== 'messages.GetHistory') return base.invoke(req);
+      base.calls.push(req.className);
+      // What Telegram really returns to an old API layer for a newer kind of message: no text at all.
+      const unsupported = new Api.Message({ id: 41467, peerId, date: base.T0, out: true, message: '', media: new Api.MessageMediaUnsupported() });
+      const normal = new Api.Message({ id: 41462, peerId, date: base.T0 - 60, message: 'обычный текст' });
+      return new Api.messages.Messages({ messages: [unsupported, normal], chats: [], users: [] });
+    },
+  };
+  const reader = new TelegramReader(fake, parseAllowedChats('@boris_test'), limits);
+  const r = await reader.getMessages({ chat: '@boris_test', limit: 10 });
+  const [u, n] = r.messages;
+  assert.equal(u.id, 41467);
+  assert.equal(u.text, '');
+  assert.equal(u.media, UNSUPPORTED_MEDIA);
+  assert.match(u.media, /not available/);
+  assert.equal(n.text, 'обычный текст');
+  assert.equal(n.media, undefined);
+});
