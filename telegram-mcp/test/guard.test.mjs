@@ -1,77 +1,85 @@
-// Read-only guard tests against the REAL GramJS classes (MessagePacker, MTProtoSender, TelegramClient),
-// without any network: requests are inspected at the send queue and never leave the process.
+// Read-only guard tests against the REAL mtcute classes (SessionConnection, TelegramClient),
+// without any network: forbidden requests are rejected before serialization and never leave the process.
 //   npm run build && npm test
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import bigInt from 'big-integer';
-import { Api, TelegramClient } from 'telegram';
-import { StringSession } from 'telegram/sessions/index.js';
-import { MTProtoSender } from 'telegram/network/MTProtoSender.js';
-import { Logger, LogLevel } from 'telegram/extensions/Logger.js';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Long } from '@mtcute/core';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const { checkRequest, installReadOnlyGuard } = await import(path.join(root, 'dist/readonly-guard.js'));
-installReadOnlyGuard();
+const { checkRequest, installReadOnlyGuard, isGuardInstalled, ALLOWED_METHODS } = await import(path.join(root, 'dist/readonly-guard.js'));
+const { createClient } = await import(path.join(root, 'dist/client.js'));
+await installReadOnlyGuard();
 
-const self = new Api.InputPeerSelf();
-const chan = new Api.InputChannel({ channelId: bigInt(1), accessHash: bigInt(2) });
-const history = new Api.messages.GetHistory({ peer: self, offsetId: 0, offsetDate: 0, addOffset: 0, limit: 10, maxId: 0, minId: 0, hash: bigInt.zero });
+// The same SessionConnection module @mtcute/core itself loads.
+const coreEntry = createRequire(import.meta.url).resolve('@mtcute/core').replace(/index\.cjs$/, 'index.js');
+const { SessionConnection } = await import(pathToFileURL(path.join(path.dirname(coreEntry), 'network', 'session-connection.js')).href);
+
+const self = { _: 'inputPeerSelf' };
+const chan = { _: 'inputChannel', channelId: 1, accessHash: Long.fromNumber(2) };
+const history = { _: 'messages.getHistory', peer: self, offsetId: 0, offsetDate: 0, addOffset: 0, limit: 10, maxId: 0, minId: 0, hash: Long.ZERO };
 
 const FORBIDDEN = [
-  new Api.messages.ReadHistory({ peer: self, maxId: 0 }),
-  new Api.channels.ReadHistory({ channel: chan, maxId: 0 }),
-  new Api.messages.ReadMentions({ peer: self }),
-  new Api.messages.ReadReactions({ peer: self }),
-  new Api.messages.SendMessage({ peer: self, message: 'x', randomId: bigInt(1) }),
-  new Api.messages.EditMessage({ peer: self, id: 1, message: 'x' }),
-  new Api.messages.DeleteMessages({ id: [1], revoke: true }),
-  new Api.messages.ForwardMessages({ fromPeer: self, toPeer: self, id: [1], randomId: [bigInt(1)] }),
-  new Api.messages.SearchGlobal({ q: 'x', filter: new Api.InputMessagesFilterEmpty(), minDate: 0, maxDate: 0, offsetRate: 0, offsetPeer: new Api.InputPeerEmpty(), offsetId: 0, limit: 10 }),
-  new Api.account.UpdateStatus({ offline: false }),
-  new Api.auth.ResetAuthorizations(),
-  new Api.auth.ExportAuthorization({ dcId: 2 }),
-  new Api.contacts.GetContacts({ hash: bigInt.zero }),
-  new Api.upload.GetFile({ location: new Api.InputPeerPhotoFileLocation({ peer: self, photoId: bigInt(1) }), offset: bigInt.zero, limit: 1024 }),
-  new Api.InvokeWithLayer({ layer: 198, query: new Api.messages.SendMessage({ peer: self, message: 'x', randomId: bigInt(1) }) }),
+  { _: 'messages.readHistory', peer: self, maxId: 0 },
+  { _: 'channels.readHistory', channel: chan, maxId: 0 },
+  { _: 'messages.readMentions', peer: self },
+  { _: 'messages.readReactions', peer: self },
+  { _: 'messages.sendMessage', peer: self, message: 'x', randomId: Long.fromNumber(1) },
+  { _: 'messages.editMessage', peer: self, id: 1, message: 'x' },
+  { _: 'messages.deleteMessages', id: [1], revoke: true },
+  { _: 'messages.forwardMessages', fromPeer: self, toPeer: self, id: [1], randomId: [Long.fromNumber(1)] },
+  { _: 'messages.searchGlobal', q: 'x', filter: { _: 'inputMessagesFilterEmpty' }, minDate: 0, maxDate: 0, offsetRate: 0, offsetPeer: { _: 'inputPeerEmpty' }, offsetId: 0, limit: 10 },
+  { _: 'account.updateStatus', offline: false },
+  { _: 'account.updateProfile', about: 'pwned' },
+  { _: 'auth.resetAuthorizations' },
+  { _: 'auth.exportAuthorization', dcId: 2 },
+  { _: 'contacts.getContacts', hash: Long.ZERO },
+  { _: 'upload.getFile', location: { _: 'inputPeerPhotoFileLocation', peer: self, photoId: Long.fromNumber(1) }, offset: Long.ZERO, limit: 1024 },
+  // Wrappers are never allowed directly: mtcute adds them itself after the guard has checked the inner request.
+  { _: 'invokeWithLayer', layer: 223, query: { _: 'messages.sendMessage', peer: self, message: 'x', randomId: Long.fromNumber(1) } },
+  { _: 'invokeWithoutUpdates', query: history },
 ];
 
 test('allowlist: read methods pass, everything else is blocked', () => {
   assert.doesNotThrow(() => checkRequest(history));
-  assert.doesNotThrow(() =>
-    checkRequest(new Api.messages.Search({ peer: self, q: 'x', filter: new Api.InputMessagesFilterEmpty(), minDate: 0, maxDate: 0, offsetId: 0, addOffset: 0, limit: 1, maxId: 0, minId: 0, hash: bigInt.zero })),
-  );
-  assert.doesNotThrow(() => checkRequest(new Api.contacts.ResolveUsername({ username: 'durov' })));
-  // The real connection setup GramJS sends: InvokeWithLayer(InitConnection(help.GetConfig))
-  const init = new Api.InitConnection({ apiId: 1, deviceModel: 'x', systemVersion: 'x', appVersion: 'x', systemLangCode: 'en', langPack: '', langCode: 'en', query: new Api.help.GetConfig() });
-  assert.doesNotThrow(() => checkRequest(new Api.InvokeWithLayer({ layer: 198, query: init })));
-  for (const req of FORBIDDEN) assert.throws(() => checkRequest(req), /Read-only guard blocked/, req.className);
-  // A forged object with an allowed name but another constructor id is rejected too.
-  assert.throws(() => checkRequest({ className: 'messages.GetHistory', CONSTRUCTOR_ID: 238054714 }), /Read-only guard/);
-  assert.throws(() => checkRequest(undefined), /Read-only guard/);
-});
-
-test('guard sits in the real MTProtoSender send queue', async () => {
-  const sender = new MTProtoSender(undefined, { logger: new Logger(LogLevel.NONE) });
-  for (const req of FORBIDDEN) {
-    await assert.rejects(sender.send(req), /Read-only guard blocked/, req.className);
+  assert.doesNotThrow(() => checkRequest({ _: 'messages.search', peer: self, q: 'x', filter: { _: 'inputMessagesFilterEmpty' } }));
+  assert.doesNotThrow(() => checkRequest({ _: 'contacts.resolveUsername', username: 'durov' }));
+  assert.doesNotThrow(() => checkRequest({ _: 'help.getConfig' }));
+  for (const req of FORBIDDEN) assert.throws(() => checkRequest(req), /Read-only guard blocked/, req._);
+  // Case and look-alike names do not pass: exact match only.
+  for (const name of ['Messages.getHistory', 'messages.getHistory ', 'messages.gethistory', 'messages.getHistoryX']) {
+    assert.throws(() => checkRequest({ _: name }), /Read-only guard/, name);
   }
-  assert.equal(sender._sendQueue.values().length, 0, 'no forbidden request reached the queue');
-  void sender.send(history); // allowed: enqueued (never sent, there is no connection)
-  assert.equal(sender._sendQueue.values().length, 1);
-  assert.equal(sender._sendQueue.values()[0].request.className, 'messages.GetHistory');
+  assert.throws(() => checkRequest(undefined), /Read-only guard/);
+  assert.throws(() => checkRequest({ className: 'messages.GetHistory' }), /Read-only guard/, 'GramJS-style objects are not accepted');
+  assert.ok(![...ALLOWED_METHODS].some((m) => /^(auth|account|upload)\.|send|edit|delete|forward|read|searchGlobal/i.test(m)));
 });
 
-test('high-level GramJS helpers that write are blocked before the wire', async () => {
-  const client = new TelegramClient(new StringSession(''), 1, '0'.repeat(32), { baseLogger: new Logger(LogLevel.NONE) });
-  const sender = new MTProtoSender(undefined, { logger: new Logger(LogLevel.NONE) });
-  client._sender = sender; // pretend we are connected; nothing can actually be sent
-  client._connectedDeferred.resolve();
-  await assert.rejects(client.markAsRead(self), /Read-only guard blocked Telegram request: messages.ReadHistory/);
-  await assert.rejects(client.sendMessage(self, { message: 'hi' }), /Read-only guard blocked Telegram request: messages.SendMessage/);
-  await assert.rejects(client.deleteMessages(self, [1], { revoke: true }), /Read-only guard blocked Telegram request: messages.DeleteMessages/);
-  await assert.rejects(client.invoke(new Api.account.UpdateProfile({ about: 'pwned' })), /account.UpdateProfile/);
-  assert.equal(sender._sendQueue.values().length, 0);
+test('guard sits in the real SessionConnection.sendRpc, before serialization', async () => {
+  assert.ok(isGuardInstalled(SessionConnection.prototype), 'patched the class @mtcute/core uses');
+  // A stub "connection": if the guard lets a request through, the original sendRpc runs and fails with
+  // "Connection destroyed" (no network). A blocked request never gets that far.
+  const stub = { _destroyed: true };
+  for (const req of FORBIDDEN) {
+    await assert.rejects(SessionConnection.prototype.sendRpc.call(stub, req), /Read-only guard blocked/, req._);
+  }
+  await assert.rejects(SessionConnection.prototype.sendRpc.call(stub, history), /Connection destroyed/, 'allowed request reaches mtcute');
+  // Installing twice does not wrap twice.
+  await installReadOnlyGuard();
+  await assert.rejects(SessionConnection.prototype.sendRpc.call(stub, FORBIDDEN[0]), /Read-only guard blocked Telegram request: messages.readHistory/);
+});
+
+test('a guarded mtcute client refuses writes before touching the network', async () => {
+  const client = createClient({ apiId: 1, apiHash: '0'.repeat(32) }, 10, true);
+  try {
+    const withTimeout = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout: request was not rejected locally')), 3000))]);
+    for (const req of [FORBIDDEN[0], FORBIDDEN[4], FORBIDDEN[6], FORBIDDEN[10], FORBIDDEN[11]]) {
+      await assert.rejects(withTimeout(client.call(req)), /Read-only guard blocked Telegram request/, req._);
+    }
+  } finally {
+    await client.destroy().catch(() => undefined);
+  }
 });

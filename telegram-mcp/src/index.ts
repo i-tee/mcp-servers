@@ -1,18 +1,19 @@
 // Server entry point: connect to Telegram with the read-only guard, resolve the whitelist, serve MCP.
 import { loadConfig } from './config.js';
-import { createGuardedClient, TelegramReader } from './telegram.js';
+import { createGuardedClient, invoker, isAuthorized } from './client.js';
+import { TelegramReader } from './telegram.js';
 import { createApp } from './app.js';
 
 const cfg = loadConfig();
 
-const client = createGuardedClient(cfg.telegram, cfg.telegram.session, cfg.limits.floodSleepMaxSec);
+const client = await createGuardedClient(cfg.telegram, cfg.telegram.session, cfg.limits.floodSleepMaxSec);
 await client.connect();
-if (!(await client.isUserAuthorized())) {
+if (!(await isAuthorized(client))) {
   console.error('Telegram session is not authorized. Run the login step again (README, "Сессия") and update TG_SESSION.');
   process.exit(1);
 }
 
-const reader = new TelegramReader(client, cfg.telegram.allowedChats, cfg.limits, cfg.telegram);
+const reader = new TelegramReader(invoker(client), cfg.telegram.allowedChats, cfg.limits, cfg.telegram);
 // Counts only: chat titles are personal data and stay out of the logs.
 const { chats, not_found } = await reader.listChats();
 console.log(`telegram: ${chats.length} whitelisted chat(s) resolved, ${not_found.length} not found`);

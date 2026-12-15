@@ -1,59 +1,47 @@
-// Code-level read-only enforcement for GramJS.
+// Code-level read-only enforcement for mtcute.
 //
 // The Telegram session string gives FULL access to the account. Telegram has no "read-only session",
-// so read-only exists only in code. This guard is the last line of defense:
+// so read-only exists only in code. Two layers, both deny by default:
 //
-// Every MTProto request GramJS sends (client.invoke(), sender.send(), pings, acks, the initial
-// InvokeWithLayer(InitConnection(...))) is put into the sender's MessagePacker queue via append().
-// We patch MessagePacker.prototype.append ONCE per process, so it covers the main sender and any
-// sender created later (reconnects, other DCs). Anything outside the allowlist is rejected BEFORE
-// it is serialized onto the wire. Deny by default: a new GramJS feature cannot slip through.
+// 1. An RPC middleware (mtcute's official hook): every client.call() passes through it first.
+// 2. A patch of SessionConnection.prototype.sendRpc: every Telegram API request mtcute sends goes
+//    through it right before serialization, including the ones mtcute sends on its own (updates.getState,
+//    help.getNearestDc, help.getConfig). It is checked BEFORE mtcute wraps it into invokeWithLayer /
+//    initConnection / invokeWithoutUpdates, so the wrappers never need to be allowed.
+//    MTProto service messages (ping, msgs_ack, msgs_state_req) are not API calls and do not pass here.
 //
-// Notably absent (blocked): messages.ReadHistory / channels.ReadHistory / ReadMentions / ReadReactions
-// (would mark messages as read), every Send*/Edit*/Delete*/Forward*, account.* (incl. UpdateStatus),
-// auth.* (incl. ResetAuthorizations, ExportAuthorization), contacts.* except ResolveUsername,
-// messages.SearchGlobal (would see chats outside the whitelist), upload.* (no media download).
+// Notably absent (blocked): messages.readHistory / channels.readHistory / readMentions / readReactions
+// (would mark messages as read), every send*/edit*/delete*/forward*, account.* (incl. updateStatus),
+// auth.* (incl. resetAuthorizations, exportAuthorization), contacts.* except resolveUsername,
+// messages.searchGlobal (would see chats outside the whitelist), upload.* (no media download).
 //
 // The login CLI (src/login.ts) does NOT install this guard, because signing in needs auth.* calls.
 // The server and the list-chats CLI always do.
 
-import { Api } from 'telegram';
-import { MessagePacker } from 'telegram/extensions/MessagePacker.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
-type TlClass = { className: string; CONSTRUCTOR_ID: number };
-
-// Allowed requests, by class. We compare className AND constructor id, so a renamed object can't pass.
-const ALLOWED_CLASSES: TlClass[] = [
-  // MTProto service messages the library sends by itself
-  Api.MsgsAck,
-  Api.MsgsStateInfo,
-  Api.Ping,
-  Api.PingDelayDisconnect,
-  // Connection setup: InvokeWithLayer(InitConnection(help.GetConfig)). Wrapped queries are checked too.
-  Api.InvokeWithLayer,
-  Api.InitConnection,
-  Api.InvokeWithoutUpdates,
-  Api.help.GetConfig,
-  // Keep-alive the library sends every 30 min
-  Api.updates.GetState,
+/** Allowed requests by TL name (mtcute's `_`). Exact match only. */
+export const ALLOWED_METHODS: ReadonlySet<string> = new Set([
+  // Connection setup and keep-alive mtcute sends by itself
+  'help.getConfig',
+  'help.getNearestDc',
+  'updates.getState',
   // Reading
-  Api.messages.GetDialogs,
-  Api.messages.GetPeerDialogs,
-  Api.messages.GetHistory, // does NOT mark as read (unlike ReadHistory)
-  Api.messages.Search, // per-chat search only
-  Api.messages.GetMessages,
-  Api.channels.GetMessages,
-  // Resolving names/ids of whitelisted chats
-  Api.contacts.ResolveUsername,
-  Api.users.GetUsers,
-  Api.messages.GetChats,
-  Api.channels.GetChannels,
-];
-
-const ALLOWED = new Map<string, number>(ALLOWED_CLASSES.map((c) => [c.className, c.CONSTRUCTOR_ID]));
-
-// Wrappers whose inner request must also be checked.
-const WRAPPERS = new Set(['InvokeWithLayer', 'InitConnection', 'InvokeWithoutUpdates']);
+  'messages.getDialogs',
+  'messages.getPeerDialogs',
+  'messages.getHistory', // does NOT mark as read (unlike readHistory)
+  'messages.search', // per-chat search only
+  'messages.getMessages',
+  'channels.getMessages',
+  // Resolving names/ids of whitelisted chats, and the "who am I" check
+  'contacts.resolveUsername',
+  'users.getUsers',
+  'messages.getChats',
+  'channels.getChannels',
+]);
 
 export class ReadOnlyViolation extends Error {
   constructor(what: string) {
@@ -62,17 +50,12 @@ export class ReadOnlyViolation extends Error {
   }
 }
 
-type TlRequest = { className?: unknown; CONSTRUCTOR_ID?: unknown; query?: unknown };
-
-/** Throws ReadOnlyViolation unless the request (and any wrapped query) is on the allowlist. */
-export function checkRequest(request: unknown, depth = 0): void {
-  if (depth > 4) throw new ReadOnlyViolation('nesting too deep');
-  const r = request as TlRequest | null;
-  const name = r && typeof r.className === 'string' ? r.className : undefined;
+/** Throws ReadOnlyViolation unless the request is on the allowlist. */
+export function checkRequest(request: unknown): void {
+  const r = request as { _?: unknown } | null | undefined;
+  const name = r && typeof r === 'object' && typeof r._ === 'string' ? r._ : undefined;
   if (!name) throw new ReadOnlyViolation('unknown object');
-  const expectedId = ALLOWED.get(name);
-  if (expectedId === undefined || r!.CONSTRUCTOR_ID !== expectedId) throw new ReadOnlyViolation(name);
-  if (WRAPPERS.has(name)) checkRequest(r!.query, depth + 1);
+  if (!ALLOWED_METHODS.has(name)) throw new ReadOnlyViolation(name);
 }
 
 export function isAllowed(request: unknown): boolean {
@@ -84,34 +67,60 @@ export function isAllowed(request: unknown): boolean {
   }
 }
 
+/** mtcute RPC middleware: rejects before the request reaches the network manager. */
+export function readOnlyMiddleware(
+  ctx: { request: unknown },
+  next: (ctx: { request: unknown }) => Promise<unknown>,
+): Promise<unknown> {
+  try {
+    checkRequest(ctx.request);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  return next(ctx);
+}
+
 const INSTALLED = Symbol.for('telegram-mcp.readonly-guard');
 
-type State = { request: unknown; reject?: (err: unknown) => void; finished?: { resolve: () => void } };
-type Packer = { append: (state: State | undefined, ...rest: unknown[]) => unknown };
+type SendRpc = (this: unknown, request: unknown, ...rest: unknown[]) => Promise<unknown>;
+
+/** The very file @mtcute/core loads, so we patch the same class instance it uses. */
+function sessionConnectionFile(): string {
+  const require = createRequire(import.meta.url);
+  // The package's "exports" hides internals; resolve its ESM entry and walk to network/ from there.
+  const entry = require.resolve('@mtcute/core').replace(/index\.cjs$/, 'index.js');
+  const file = path.join(path.dirname(entry), 'network', 'session-connection.js');
+  if (!fs.existsSync(file)) {
+    throw new Error(`mtcute internals changed: ${file} not found, refusing to run without read-only guard`);
+  }
+  return file;
+}
 
 /**
- * Patch GramJS's send queue. Idempotent. Fails closed: if the library internals changed and the
- * hook point is gone, we throw instead of running unguarded.
+ * Patch mtcute's SessionConnection.sendRpc. Idempotent. Fails closed: if the library internals changed
+ * and the hook point is gone, we throw instead of running unguarded.
  */
-export function installReadOnlyGuard(): void {
-  const proto = (MessagePacker as unknown as { prototype: Packer & { [INSTALLED]?: boolean } }).prototype;
-  if (proto[INSTALLED]) return;
-  if (typeof proto.append !== 'function') {
-    throw new Error('GramJS internals changed: MessagePacker.append() not found, refusing to run without read-only guard');
+export async function installReadOnlyGuard(): Promise<void> {
+  const mod = (await import(pathToFileURL(sessionConnectionFile()).href)) as {
+    SessionConnection?: { prototype: { sendRpc?: SendRpc; [INSTALLED]?: boolean } };
+  };
+  const proto = mod.SessionConnection?.prototype;
+  if (!proto || typeof proto.sendRpc !== 'function') {
+    throw new Error('mtcute internals changed: SessionConnection.sendRpc() not found, refusing to run without read-only guard');
   }
-  const original = proto.append;
-  proto.append = function guardedAppend(this: Packer, state: State | undefined, ...rest: unknown[]) {
-    // GramJS sometimes appends `undefined` as a wake-up marker; that sends nothing.
-    if (state !== undefined && state !== null) {
-      try {
-        checkRequest(state.request);
-      } catch (err) {
-        state.finished?.resolve();
-        state.reject?.(err);
-        return undefined; // never reaches the queue, never serialized
-      }
+  if (proto[INSTALLED]) return;
+  const original = proto.sendRpc;
+  proto.sendRpc = function guardedSendRpc(this: unknown, request: unknown, ...rest: unknown[]) {
+    try {
+      checkRequest(request);
+    } catch (err) {
+      return Promise.reject(err); // never serialized, never reaches the socket
     }
-    return original.call(this, state, ...rest);
+    return original.call(this, request, ...rest);
   };
   proto[INSTALLED] = true;
+}
+
+export function isGuardInstalled(proto: object): boolean {
+  return (proto as { [INSTALLED]?: boolean })[INSTALLED] === true;
 }

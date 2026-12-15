@@ -1,21 +1,23 @@
 // Telegram access, read-only and limited to a whitelist of chats.
 //
-// We call the raw MTProto methods ourselves (messages.GetHistory, messages.Search, ...) instead of
-// GramJS's high-level helpers, so we know exactly which requests go out. The read-only guard
+// We call the raw MTProto methods ourselves (messages.getHistory, messages.search, ...) instead of
+// mtcute's high-level helpers, so we know exactly which requests go out. The read-only guard
 // (readonly-guard.ts) still checks every request at the transport level as a second layer.
+//
+// The reader works on plain TL objects ({ _: 'peerUser', userId: 1 }) and does not import mtcute:
+// the client lives in client.ts, tests pass a fake.
 
-import bigInt from 'big-integer';
-import { Api, TelegramClient } from 'telegram';
-import { StringSession } from 'telegram/sessions/index.js';
-import { Logger, LogLevel } from 'telegram/extensions/Logger.js';
-import { DEFAULT_RECENT_TYPES, recentLimit, type ChatPolicy, type ChatType, type Limits, type TelegramApiConfig } from './config.js';
-import { installReadOnlyGuard } from './readonly-guard.js';
+import { Long } from '@mtcute/core';
+import { DEFAULT_RECENT_TYPES, recentLimit, type ChatPolicy, type ChatType, type Limits } from './config.js';
+import { richMessageText } from './rich-text.js';
 
 export type { ChatType };
 
-/** The only thing the reader needs from GramJS. Tests pass a fake. */
+type AnyObj = Record<string, any>;
+
+/** The only thing the reader needs from the Telegram client: send one raw TL request. */
 export interface Invoker {
-  invoke<R extends Api.AnyRequest>(request: R): Promise<R['__response']>;
+  invoke(request: AnyObj): Promise<unknown>;
 }
 
 export interface AllowedChat {
@@ -26,7 +28,7 @@ export interface AllowedChat {
   username?: string;
   /** The whitelist entry that matched this chat. */
   allowedAs: string;
-  inputPeer: Api.TypeInputPeer;
+  inputPeer: AnyObj;
 }
 
 export interface MessageOut {
@@ -43,26 +45,20 @@ export interface MessageOut {
   edited?: string;
 }
 
-/** Create a GramJS client with the read-only guard installed. Used by the server and the list-chats CLI. */
-export function createGuardedClient(api: TelegramApiConfig, session: string, floodSleepMaxSec: number): TelegramClient {
-  installReadOnlyGuard();
-  return new TelegramClient(new StringSession(session), api.apiId, api.apiHash, {
-    connectionRetries: 5,
-    autoReconnect: true,
-    floodSleepThreshold: floodSleepMaxSec,
-    // Shows up in Telegram -> Settings -> Devices, so you can recognize and terminate it.
-    deviceModel: 'Claude MCP (read-only)',
-    systemVersion: 'Linux',
-    appVersion: '0.1.0',
-    // No info-level logs: they would include DC addresses and request names, never needed in prod.
-    baseLogger: new Logger(LogLevel.ERROR),
-  });
-}
-
 // ---------- small helpers ----------------------------------------------------------------
 
-type AnyObj = Record<string, any>;
-const cls = (o: unknown): string => (o && typeof o === 'object' ? String((o as AnyObj).className ?? '') : '');
+/**
+ * TL type name in "class" form: mtcute's `_` 'messages.dialogsSlice' -> 'messages.DialogsSlice',
+ * 'peerUser' -> 'PeerUser'. Keeps the parsing code readable and independent of the client library.
+ */
+export function cls(o: unknown): string {
+  if (!o || typeof o !== 'object') return '';
+  const name = (o as AnyObj)._;
+  if (typeof name !== 'string' || !name) return '';
+  const dot = name.lastIndexOf('.');
+  return name.slice(0, dot + 1) + name.charAt(dot + 1).toUpperCase() + name.slice(dot + 2);
+}
+const ZERO = Long.ZERO;
 const idStr = (v: unknown): string => (v === undefined || v === null ? '' : String(v));
 const iso = (unix: number): string => new Date(unix * 1000).toISOString();
 
@@ -124,9 +120,7 @@ class Entities {
         type: e.self ? 'self' : e.bot ? 'bot' : 'user',
         username: e.username || undefined,
         allowedAs,
-        inputPeer: e.self
-          ? new Api.InputPeerSelf()
-          : new Api.InputPeerUser({ userId: e.id, accessHash: e.accessHash ?? bigInt.zero }),
+        inputPeer: e.self ? { _: 'inputPeerSelf' } : { _: 'inputPeerUser', userId: e.id, accessHash: e.accessHash ?? ZERO },
       };
     }
     if (k === 'Chat' || k === 'ChatForbidden') {
@@ -135,7 +129,7 @@ class Entities {
         title: String(e.title ?? markedId),
         type: 'group',
         allowedAs,
-        inputPeer: new Api.InputPeerChat({ chatId: e.id }),
+        inputPeer: { _: 'inputPeerChat', chatId: e.id },
       };
     }
     if (k === 'Channel' || k === 'ChannelForbidden') {
@@ -145,7 +139,7 @@ class Entities {
         type: e.broadcast ? 'channel' : 'supergroup',
         username: e.username || undefined,
         allowedAs,
-        inputPeer: new Api.InputPeerChannel({ channelId: e.id, accessHash: e.accessHash ?? bigInt.zero }),
+        inputPeer: { _: 'inputPeerChannel', channelId: e.id, accessHash: e.accessHash ?? ZERO },
       };
     }
     return undefined;
@@ -214,12 +208,17 @@ function cut(text: string, max: number): string {
 export async function* iterDialogs(tg: Invoker, max: number): AsyncGenerator<AllowedChat> {
   let offsetDate = 0;
   let offsetId = 0;
-  let offsetPeer: Api.TypeInputPeer = new Api.InputPeerEmpty();
+  let offsetPeer: AnyObj = { _: 'inputPeerEmpty' };
   let scanned = 0;
   while (scanned < max) {
-    const res = (await tg.invoke(
-      new Api.messages.GetDialogs({ offsetDate, offsetId, offsetPeer, limit: Math.min(100, max - scanned), hash: bigInt.zero }),
-    )) as AnyObj;
+    const res = (await tg.invoke({
+      _: 'messages.getDialogs',
+      offsetDate,
+      offsetId,
+      offsetPeer,
+      limit: Math.min(100, max - scanned),
+      hash: ZERO,
+    })) as AnyObj;
     const dialogs = (res.dialogs ?? []) as AnyObj[];
     if (!dialogs.length) return;
     const ents = new Entities(res);
@@ -325,14 +324,14 @@ export class TelegramReader {
 
     for (const entry of this.explicit) {
       if (entry === 'me') {
-        const users = (await this.tg.invoke(new Api.users.GetUsers({ id: [new Api.InputUserSelf()] }))) as AnyObj[];
+        const users = (await this.tg.invoke({ _: 'users.getUsers', id: [{ _: 'inputUserSelf' }] })) as AnyObj[];
         const ents = new Entities({ users });
         const chat = users[0] ? ents.toChat(idStr(users[0].id), entry) : undefined;
         if (chat) found.set(chat.id, chat);
         else missing.push(entry);
       } else if (entry.startsWith('@')) {
         try {
-          const res = (await this.tg.invoke(new Api.contacts.ResolveUsername({ username: entry.slice(1) }))) as AnyObj;
+          const res = (await this.tg.invoke({ _: 'contacts.resolveUsername', username: entry.slice(1) })) as AnyObj;
           const chat = new Entities(res).toChat(markedPeerId(res.peer) ?? '', entry);
           if (chat) found.set(chat.id, chat);
           else missing.push(entry);
@@ -420,7 +419,9 @@ export class TelegramReader {
         id: m.id,
         date: iso(m.date),
         from: m.out ? 'me' : ents.name(fromId),
-        text: cut(String(m.message ?? ''), this.limits.maxTextChars),
+        // Rich messages (newer clients: lists, headings, quotes) carry an empty `message` and the content in
+        // `richMessage` blocks. Plain messages are unchanged.
+        text: cut(String(m.message ?? '') || (m.richMessage ? richMessageText(m.richMessage) : ''), this.limits.maxTextChars),
       };
       if (withChat) msg.chat = { id: chat.id, title: chat.title };
       if (fromId && !m.out) msg.from_id = fromId;
@@ -440,7 +441,8 @@ export class TelegramReader {
     const chat = await this.findChat(args.chat);
     const limit = Math.min(args.limit, this.limits.maxMessages);
     const res = (await this.tg.invoke(
-      new Api.messages.GetHistory({
+      {
+        _: 'messages.getHistory',
         peer: chat.inputPeer,
         offsetId: args.offsetId ?? 0,
         offsetDate: args.before ? Math.floor(args.before.getTime() / 1000) : 0,
@@ -448,8 +450,8 @@ export class TelegramReader {
         limit,
         maxId: 0,
         minId: 0,
-        hash: bigInt.zero,
-      }),
+        hash: ZERO,
+      },
     )) as AnyObj;
     if (cls(res) === 'messages.MessagesNotModified')
       return { chat: { id: chat.id, title: chat.title }, messages: [], has_more: false };
@@ -479,10 +481,11 @@ export class TelegramReader {
     for (const chat of targets) {
       try {
         const res = (await this.tg.invoke(
-          new Api.messages.Search({
+          {
+            _: 'messages.search',
             peer: chat.inputPeer,
             q: args.query,
-            filter: new Api.InputMessagesFilterEmpty(),
+            filter: { _: 'inputMessagesFilterEmpty' },
             minDate: args.since ? Math.floor(args.since.getTime() / 1000) : 0,
             maxDate: args.before ? Math.floor(args.before.getTime() / 1000) : 0,
             offsetId: 0,
@@ -490,8 +493,8 @@ export class TelegramReader {
             limit,
             maxId: 0,
             minId: 0,
-            hash: bigInt.zero,
-          }),
+            hash: ZERO,
+          },
         )) as AnyObj;
         results.push(...this.format(chat, res, true));
       } catch (err) {

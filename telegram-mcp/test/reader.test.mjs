@@ -222,20 +222,18 @@ test('search across recent:N is capped to the newest maxSearchChats chats', asyn
 });
 
 test('a message Telegram sends as MessageMediaUnsupported is described, not shown as empty', async () => {
-  const { Api } = await import('telegram');
-  const bigInt = (await import('big-integer')).default;
   const { UNSUPPORTED_MEDIA } = await import(path.join(root, 'dist/telegram.js'));
   const base = createFakeTelegram();
-  const peerId = new Api.PeerUser({ userId: bigInt(222) });
+  const peerId = { _: "peerUser", userId: 222 };
   const fake = {
     calls: base.calls,
     invoke: async (req) => {
-      if (req.className !== 'messages.GetHistory') return base.invoke(req);
-      base.calls.push(req.className);
+      if (req._ !== 'messages.getHistory') return base.invoke(req);
+      base.calls.push('messages.GetHistory');
       // What Telegram really returns to an old API layer for a newer kind of message: no text at all.
-      const unsupported = new Api.Message({ id: 41467, peerId, date: base.T0, out: true, message: '', media: new Api.MessageMediaUnsupported() });
-      const normal = new Api.Message({ id: 41462, peerId, date: base.T0 - 60, message: 'обычный текст' });
-      return new Api.messages.Messages({ messages: [unsupported, normal], chats: [], users: [] });
+      const unsupported = { _: "message", id: 41467, peerId, date: base.T0, out: true, message: "", media: { _: "messageMediaUnsupported" } };
+      const normal = { _: "message", id: 41462, peerId, date: base.T0 - 60, message: "обычный текст" };
+      return { _: "messages.messages", messages: [unsupported, normal], chats: [], users: [] };
     },
   };
   const reader = new TelegramReader(fake, parseAllowedChats('@boris_test'), limits);
@@ -247,4 +245,56 @@ test('a message Telegram sends as MessageMediaUnsupported is described, not show
   assert.match(u.media, /not available/);
   assert.equal(n.text, 'обычный текст');
   assert.equal(n.media, undefined);
+});
+
+test('rich messages (empty "message", content in richMessage blocks) come back as plain text', async () => {
+  const P = (text) => ({ _: 'textPlain', text });
+  const para = (text) => ({ _: 'pageBlockParagraph', text });
+  const richMessage = {
+    _: 'richMessage',
+    blocks: [
+      para({ _: 'textConcat', texts: [P('План на '), { _: 'textBold', text: P('неделю') }, P(':')] }),
+      {
+        _: 'pageBlockOrderedList',
+        items: [
+          { _: 'pageListOrderedItemText', num: '1', text: P('Промпт → категория') },
+          { _: 'pageListOrderedItemText', num: '2', text: { _: 'textUrl', text: P('отчёт'), url: 'https://example.com/r' } },
+        ],
+      },
+      { _: 'pageBlockList', items: [{ _: 'pageListItemText', checkbox: true, checked: true, text: P('готово') }, { _: 'pageListItemText', text: P('пункт') }] },
+      { _: 'pageBlockBlockquote', text: P('цитата'), caption: { _: 'textEmpty' } },
+      { _: 'pageBlockTable', title: { _: 'textEmpty' }, rows: [{ _: 'pageTableRow', cells: [{ _: 'pageTableCell', text: P('a') }, { _: 'pageTableCell', text: P('b') }] }] },
+      { _: 'pageBlockPhoto', photoId: 1, caption: { _: 'pageCaption', text: P('скрин'), credit: { _: 'textEmpty' } } },
+      { _: 'pageBlockDivider' },
+      // A block type from the future: its text must survive.
+      { _: 'pageBlockSomethingNew', inner: { _: 'whatever', text: { _: 'textItalic', text: P('новый блок') } } },
+    ],
+    photos: [],
+    documents: [],
+  };
+  const base = createFakeTelegram();
+  const peerId = { _: 'peerUser', userId: 222 };
+  const fake = {
+    calls: base.calls,
+    invoke: async (req) =>
+      req._ !== 'messages.getHistory'
+        ? base.invoke(req)
+        : { _: 'messages.messages', messages: [{ _: 'message', id: 41467, peerId, date: base.T0, out: true, message: '', richMessage }], chats: [], users: [] },
+  };
+  const reader = new TelegramReader(fake, parseAllowedChats('@boris_test'), limits);
+  const [m] = (await reader.getMessages({ chat: '@boris_test', limit: 5 })).messages;
+  assert.equal(
+    m.text,
+    [
+      'План на неделю:',
+      '1. Промпт → категория\n2. отчёт (https://example.com/r)',
+      '• [x] готово\n• пункт',
+      '> цитата',
+      'a | b',
+      '[photo] скрин',
+      '———',
+      'новый блок',
+    ].join('\n\n'),
+  );
+  assert.equal(m.media, undefined);
 });

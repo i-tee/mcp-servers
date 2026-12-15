@@ -7,14 +7,13 @@
 // The session string is FULL access to your account. It is printed once, here, and nowhere else:
 // nothing is written to disk or logs. Paste it into .env, then run `clear`.
 //
-// This script never creates an account: if the number is not registered in Telegram, it stops.
+// This script never creates an account: it only calls sendCode / signIn / checkPassword, never signUp.
+// If the number is not registered in Telegram, signIn fails and the script stops.
 // It does NOT install the read-only guard, because signing in needs auth.* requests.
 
 import readline from 'node:readline';
-import { Api, TelegramClient } from 'telegram';
-import { StringSession } from 'telegram/sessions/index.js';
-import { Logger, LogLevel } from 'telegram/extensions/Logger.js';
 import { loadTelegramApiConfig } from './config.js';
+import { createClient } from './client.js';
 
 /** Prompt on stderr; with hidden=true the typed characters are not echoed. */
 function ask(question: string, hidden = false): Promise<string> {
@@ -35,50 +34,48 @@ function ask(question: string, hidden = false): Promise<string> {
 }
 
 const say = (s: string) => process.stderr.write(`${s}\n`);
+const errText = (err: unknown) => (err as { text?: string }).text ?? (err instanceof Error ? err.message : String(err));
 
 async function main(): Promise<void> {
   if (!process.stdin.isTTY) throw new Error('Run this in an interactive terminal (docker compose run --rm -it ...)');
   const api = loadTelegramApiConfig();
-  const client = new TelegramClient(new StringSession(''), api.apiId, api.apiHash, {
-    connectionRetries: 3,
-    deviceModel: 'Claude MCP (read-only)',
-    systemVersion: 'Linux',
-    appVersion: '0.1.0',
-    baseLogger: new Logger(LogLevel.ERROR),
-  });
+  const client = createClient(api, 10, false);
   await client.connect();
 
   try {
-    const phone = await ask('Номер телефона в международном формате (например +79991234567): ');
-    if (!/^\+?\d{7,15}$/.test(phone.replace(/[\s()-]/g, ''))) throw new Error('Неверный формат номера');
-    const phoneNumber = phone.replace(/[\s()-]/g, '');
+    const phone = (await ask('Номер телефона в международном формате (например +79991234567): ')).replace(/[\s()-]/g, '');
+    if (!/^\+?\d{7,15}$/.test(phone)) throw new Error('Неверный формат номера');
 
-    const { phoneCodeHash, isCodeViaApp } = await client.sendCode(api, phoneNumber);
-    say(isCodeViaApp ? 'Код отправлен в приложение Telegram (чат «Telegram»).' : 'Код отправлен по SMS.');
+    const sent = await client.sendCode({ phone });
+    if (!('phoneCodeHash' in sent)) throw new Error('Неожиданный ответ Telegram: уже авторизовано');
+    say(sent.type === 'app' ? 'Код отправлен в приложение Telegram (чат «Telegram»).' : `Код отправлен (${sent.type}).`);
     const code = (await ask('Код из Telegram: ', true)).replace(/\D/g, '');
 
+    let me;
     try {
-      const res = await client.invoke(new Api.auth.SignIn({ phoneNumber, phoneCodeHash, phoneCode: code }));
-      if (res instanceof Api.auth.AuthorizationSignUpRequired) {
+      me = await client.signIn({ phone, phoneCodeHash: sent.phoneCodeHash, phoneCode: code });
+    } catch (err) {
+      const text = errText(err);
+      if (/PHONE_NUMBER_UNOCCUPIED|SIGN_UP|sign up/i.test(text)) {
         throw new Error('Этот номер не зарегистрирован в Telegram. Скрипт не создаёт аккаунты, выход.');
       }
-    } catch (err) {
-      if ((err as { errorMessage?: string }).errorMessage !== 'SESSION_PASSWORD_NEEDED') throw err;
-      let tries = 0;
-      await client.signInWithPassword(api, {
-        password: async (hint) => ask(`Облачный пароль (2FA)${hint ? `, подсказка: ${hint}` : ''}: `, true),
-        onError: async (e) => {
-          tries += 1;
-          say(`Ошибка: ${e.message}${tries < 3 ? ', попробуй ещё раз' : ''}`);
-          return tries >= 3;
-        },
-      });
+      if (!/SESSION_PASSWORD_NEEDED/.test(text)) throw err;
+      for (let tries = 1; ; tries++) {
+        const hint = await client.getPasswordHint().catch(() => null);
+        const password = await ask(`Облачный пароль (2FA)${hint ? `, подсказка: ${hint}` : ''}: `, true);
+        try {
+          me = await client.checkPassword(password);
+          break;
+        } catch (e) {
+          say(`Ошибка: ${errText(e)}${tries < 3 ? ', попробуй ещё раз' : ''}`);
+          if (tries >= 3) throw e;
+        }
+      }
     }
 
-    const me = await client.getMe();
-    const session = client.session.save() as unknown as string;
+    const session = await client.exportSession();
     say('');
-    say(`Вход выполнен: ${[me.firstName, me.lastName].filter(Boolean).join(' ')}${me.username ? ` (@${me.username})` : ''}`);
+    say(`Вход выполнен: ${me.displayName}${me.username ? ` (@${me.username})` : ''}`);
     say('Скопируй строку ниже в .env как TG_SESSION=... и потом выполни `clear`.');
     say('Это полный доступ к аккаунту: никуда больше её не отправляй.');
     say('----- TG_SESSION -----');
@@ -92,6 +89,6 @@ async function main(): Promise<void> {
 main()
   .then(() => process.exit(0))
   .catch((err) => {
-    say(`Не получилось: ${err instanceof Error ? err.message : String(err)}`);
+    say(`Не получилось: ${errText(err)}`);
     process.exit(1);
   });

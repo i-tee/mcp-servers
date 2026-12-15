@@ -3,7 +3,8 @@
 // Uses the same read-only guard as the server. Output goes only to your terminal.
 
 import { loadLimits, loadTelegramApiConfig } from './config.js';
-import { createGuardedClient, iterDialogs } from './telegram.js';
+import { createGuardedClient, invoker, isAuthorized } from './client.js';
+import { iterDialogs } from './telegram.js';
 
 const max = Math.min(Number.parseInt(process.argv[2] ?? '100', 10) || 100, 2000);
 const session = process.env.TG_SESSION?.trim();
@@ -12,12 +13,12 @@ if (!session) {
   process.exit(1);
 }
 
-const client = createGuardedClient(loadTelegramApiConfig(), session, loadLimits().floodSleepMaxSec);
+const client = await createGuardedClient(loadTelegramApiConfig(), session, loadLimits().floodSleepMaxSec);
 try {
   await client.connect();
-  if (!(await client.isUserAuthorized())) throw new Error('session is not authorized, run the login step again');
+  if (!(await isAuthorized(client))) throw new Error('session is not authorized, run the login step again');
   console.log(['id', 'type', 'title', 'username'].join('\t'));
-  for await (const c of iterDialogs(client, max)) {
+  for await (const c of iterDialogs(invoker(client), max)) {
     console.log([c.id, c.type, c.title.replace(/\s+/g, ' '), c.username ? `@${c.username}` : ''].join('\t'));
   }
 } catch (err) {

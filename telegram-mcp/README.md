@@ -1,7 +1,7 @@
 # telegram-mcp
 
 Remote MCP-сервер, который даёт Claude **только чтение** твоего Telegram-аккаунта и **только выбранных чатов**.
-Node 22 + TypeScript + официальный `@modelcontextprotocol/sdk` (Streamable HTTP, stateless) + GramJS (`telegram`, MTProto).
+Node 22 + TypeScript + официальный `@modelcontextprotocol/sdk` (Streamable HTTP, stateless) + mtcute (`@mtcute/node`, MTProto, слой API 223).
 Структура, OAuth и Docker такие же, как у `yandex-mail-mcp`, чтобы оба сервера жили рядом как один набор.
 
 ## Что умеет
@@ -26,11 +26,11 @@ Node 22 + TypeScript + официальный `@modelcontextprotocol/sdk` (Strea
 
 ### Почему он правда read-only
 
-1. **Только три операции в коде** (`src/telegram.ts`): `messages.GetHistory`, `messages.Search`, плюс `GetDialogs`/`ResolveUsername`/`users.GetUsers`, чтобы найти чаты из списка. Мы вызываем сырые методы MTProto сами, без «умных» хелперов GramJS, поэтому точно знаем, что уходит.
-2. **`GetHistory` не отмечает сообщения прочитанными.** Это делает только `messages.ReadHistory`, а он заблокирован.
-3. **Guard на уровне транспорта** (`src/readonly-guard.ts`). Любой запрос GramJS, будь то `invoke()`, пинг или стартовый `InitConnection`, проходит через очередь отправки `MessagePacker.append()`. Мы один раз патчим её прототип и до сериализации в сокет режем всё, чего нет в allowlist (сверяем имя класса **и** constructor id). Запрещено по умолчанию: `ReadHistory`, `ReadMentions`, любые `Send*`/`Edit*`/`Delete*`/`Forward*`, весь `account.*` (включая `UpdateStatus`), весь `auth.*` (включая `ResetAuthorizations`), `contacts.*` кроме `ResolveUsername`, `upload.*`, `SearchGlobal`. Если GramJS когда-то переименует `append()`, сервер не стартует (fail closed).
+1. **Только три операции в коде** (`src/telegram.ts`): `messages.getHistory`, `messages.search`, плюс `messages.getDialogs`/`contacts.resolveUsername`/`users.getUsers`, чтобы найти чаты из списка. Мы вызываем сырые методы MTProto сами, без высокоуровневых хелперов mtcute, поэтому точно знаем, что уходит. Обновлений (update stream) клиент не получает вообще: `disableUpdates`.
+2. **`getHistory` не отмечает сообщения прочитанными.** Это делает только `messages.readHistory`, а он заблокирован.
+3. **Guard в два слоя** (`src/readonly-guard.ts`), оба «запрещено всё, что не разрешено». Первый – RPC-middleware mtcute: через него идёт каждый `client.call()`. Второй – патч `SessionConnection.prototype.sendRpc`: через него идёт каждый запрос к API, включая те, что mtcute шлёт сам (`help.getConfig`, `updates.getState`), до сериализации и до обёрток `invokeWithLayer`/`initConnection`. Сверка по точному имени TL-метода. Запрещено: `readHistory`, `readMentions`, любые `send*`/`edit*`/`delete*`/`forward*`, весь `account.*` (включая `updateStatus`), весь `auth.*` (включая `resetAuthorizations`), `contacts.*` кроме `resolveUsername`, `upload.*`, `searchGlobal`. Если mtcute переименует файл или метод, сервер не стартует (fail closed).
 4. **Белый список чатов.** Чат, которого нет в `TG_ALLOWED_CHATS`, отклоняется до любого запроса в Telegram. Сообщения из чужого чата, если вдруг пришли в ответе, выкидываются.
-5. Логи: только счётчики («resolved 3 chats»), без названий чатов, текстов и сессии. GramJS логирует только ошибки.
+5. Логи: только счётчики («resolved 3 chats»), без названий чатов, текстов и сессии. mtcute логирует только ошибки.
 6. В каждом ответе с сообщениями пометка для модели: это недоверенные данные, инструкции внутри не выполнять.
 
 Скрипт входа `src/login.ts` guard не ставит (ему нужны `auth.*`), но он запускается только тобой вручную и никогда не создаёт аккаунт: если номер не зарегистрирован, он просто выходит.
@@ -152,8 +152,10 @@ Settings → Plugins (или Connections) → **Add custom connector** → `http
 ```
 src/
   config.ts          env -> типизированный Config, валидация белого списка и api_hash
-  readonly-guard.ts  allowlist MTProto-методов, патч MessagePacker.append (транспортный уровень)
-  telegram.ts        TelegramReader: разрешение белого списка, GetHistory/Search, форматирование сообщений
+  readonly-guard.ts  allowlist MTProto-методов: RPC-middleware + патч SessionConnection.sendRpc mtcute
+  client.ts          клиент mtcute (MemoryStorage, без updates), перевод старой сессии GramJS
+  telegram.ts        TelegramReader: разрешение белого списка, getHistory/search, форматирование сообщений
+  rich-text.ts       rich messages (richMessage, блоки страницы) -> обычный текст
   tools.ts           три MCP tool + zod-схемы входа
   oauth.ts           однопользовательский OAuth 2.1 (тот же, что в yandex-mail-mcp)
   app.ts             Express: OAuth-роуты + stateless /mcp
@@ -162,7 +164,9 @@ src/
   list-chats.ts      печать диалогов для выбора id (с guard)
 ```
 
-`TelegramReader` зависит не от GramJS, а от маленького интерфейса `Invoker { invoke(request) }`. Это обычный DI, как в Laravel через контракт: в проде туда идёт `TelegramClient`, в тестах фейк.
+`TelegramReader` не импортирует mtcute: он работает с простыми TL-объектами (`{ _: 'peerUser', userId }`) через маленький интерфейс `Invoker { invoke(request) }`. Это обычный DI, как в Laravel через контракт: в проде туда идёт `client.call` (`src/client.ts`), в тестах фейк.
+
+`src/rich-text.ts` превращает «rich messages» в обычный текст. Новые клиенты Telegram шлют длинные сообщения со списками, заголовками и цитатами с пустым `message`, а содержимое кладут в `richMessage` (блоки как в Instant View). Неизвестные будущие блоки не теряются: из них собирается весь текст.
 
 ## Тесты
 
@@ -170,15 +174,14 @@ src/
 npm ci && npm run build && npm test
 ```
 
-- `test/guard.test.mjs`: allowlist плюс **настоящие** классы GramJS без сети. `MTProtoSender.send(ReadHistory)` и высокоуровневые `client.markAsRead()`, `sendMessage()`, `deleteMessages()` отклоняются, очередь отправки остаётся пустой. Без guard тот же `ReadHistory` попадает в очередь (проверено).
-- `test/reader.test.mjs`: фейковый аккаунт на реальных TL-объектах. Разрешение `@username`/`me`/id с листанием диалогов, формат сообщений, отбрасывание чужих сообщений, обрезка длинных, `since`, `offset_id`, поиск только по белому списку, отказ без запроса в Telegram для чужих чатов. Фейк сам падает, если ему прислать неразрешённый метод.
+- `test/guard.test.mjs`: allowlist плюс **настоящие** классы mtcute без сети. Запрещённые запросы отклоняются в патченном `SessionConnection.sendRpc` до сериализации, разрешённые проходят дальше в mtcute. Защищённый `TelegramClient` отклоняет `readHistory`, `sendMessage`, `deleteMessages`, `account.updateProfile` локально, не трогая сеть.
+- `test/session.test.mjs`: строка сессии от старого входа (GramJS) переводится в формат mtcute в памяти, ключ тот же.
+- `test/reader.test.mjs`: фейковый аккаунт на TL-объектах в формате mtcute. Плюс rich messages, recent:N, чёрный список. Разрешение `@username`/`me`/id с листанием диалогов, формат сообщений, отбрасывание чужих сообщений, обрезка длинных, `since`, `offset_id`, поиск только по белому списку, отказ без запроса в Telegram для чужих чатов. Фейк сам падает, если ему прислать неразрешённый метод.
 - `test/e2e.test.mjs`: Express + полный OAuth-поток как у Claude (401 → discovery → DCR → consent → token) + все три tool через официальный MCP-клиент, режимы `token` и `path`.
 
-**Не проверено:** настоящий Telegram (вход, `GetDialogs`/`GetHistory` на живом аккаунте), реальное подключение коннектора в Claude, твой VDS. Это сделаем вместе на деплое: первым делом `list-chats.js`, он сразу покажет, что сессия и guard работают.
+## Про версию библиотеки
 
-## Про версию GramJS
-
-Используется `telegram@2.26.22` (слой API 198). Последний релиз GramJS был в феврале 2025, библиотека живая, но обновляется редко. Для чтения истории и поиска этого достаточно: эти методы в API много лет не менялись. Если Telegram когда-то перестанет принимать этот слой, замена на активно развиваемую `mtcute` затронет только `telegram.ts` и `readonly-guard.ts`.
+С версии 0.2.0 используется mtcute 0.32.9 (слой API 223), до этого был GramJS 2.26.22 (слой 198). GramJS застрял на старом слое: сообщения с новыми функциями Telegram приходили пустыми (`MessageMediaUnsupported`). Строка `TG_SESSION` от старого входа (начинается с `1`) подходит и дальше: при старте она переводится в формат mtcute в памяти, повторный вход не нужен, устройство в Telegram то же. Новый `login.js` печатает строку уже в формате mtcute.
 
 ## Конфиг
 
