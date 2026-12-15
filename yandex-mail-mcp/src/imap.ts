@@ -2,7 +2,7 @@
 // There is no generic "run command" path, every mailbox is opened with EXAMINE,
 // bodies are fetched with BODY.PEEK[], and installReadOnlyGuard() blocks anything else on the wire.
 
-import { ImapFlow, type FetchMessageObject, type MessageAddressObject } from 'imapflow';
+import { ImapFlow, type FetchMessageObject, type MessageAddressObject, type MessageStructureObject } from 'imapflow';
 import { simpleParser, type AddressObject } from 'mailparser';
 import type { Config } from './config.js';
 import { installReadOnlyGuard } from './readonly-guard.js';
@@ -32,7 +32,23 @@ export interface MessageDetail extends MessageSummary {
   text: string;
   textTruncated: boolean;
   sourceTruncated: boolean;
-  attachments: { filename?: string; contentType: string; size: number }[];
+  attachments: AttachmentInfo[];
+}
+
+export interface AttachmentInfo {
+  /** Body part number for get_attachment, e.g. "2" or "1.2". */
+  part?: string;
+  filename?: string;
+  contentType: string;
+  /** Approximate decoded size in bytes. */
+  size: number;
+  /** Shown inside the HTML body (a picture of the letter itself) rather than attached. */
+  inline?: true;
+}
+
+export interface AttachmentContent {
+  info: AttachmentInfo;
+  bytes: Buffer;
 }
 
 export interface SearchParams {
@@ -76,6 +92,78 @@ function toIso(d: Date | string | undefined): string | undefined {
   if (!d) return undefined;
   const date = d instanceof Date ? d : new Date(d);
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+/** "=?UTF-8?B?...?=" words in a filename (imapflow leaves them as is). RFC 2231 names are decoded by imapflow. */
+function decodeWords(s: string): string {
+  return s.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=\s*/g, (all, charset: string, enc: string, text: string) => {
+    try {
+      const bytes =
+        enc.toUpperCase() === 'B'
+          ? Buffer.from(text, 'base64')
+          : Buffer.from(text.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16))), 'latin1');
+      return new TextDecoder(charset.toLowerCase().split('*')[0]).decode(bytes);
+    } catch {
+      return all;
+    }
+  });
+}
+
+/**
+ * Attachments from BODYSTRUCTURE: every leaf that is not the letter's own text. Unlike the parsed source this
+ * also sees attachments beyond the MAX_MESSAGE_BYTES cut, and gives each a part number to download it by.
+ * A forwarded message (message/rfc822) counts as one attachment.
+ */
+export function listAttachments(root: MessageStructureObject | undefined): AttachmentInfo[] {
+  const out: AttachmentInfo[] = [];
+  const walk = (node: MessageStructureObject, parent: string) => {
+    const type = String(node.type ?? '').toLowerCase();
+    if (type.startsWith('multipart/')) {
+      for (const child of node.childNodes ?? []) walk(child, type);
+      return;
+    }
+    const rawName = node.dispositionParameters?.filename ?? node.parameters?.name;
+    const filename = rawName ? decodeWords(String(rawName)) : undefined;
+    const disposition = String(node.disposition ?? '').toLowerCase();
+    const isBodyText = (type === 'text/plain' || type === 'text/html') && disposition !== 'attachment' && !filename;
+    if (isBodyText) return;
+    // A single-part message whose only part is, say, a PDF: it is still an attachment ("1" or "TEXT").
+    const size = Math.round((node.size ?? 0) * (String(node.encoding ?? '').toLowerCase() === 'base64' ? 0.74 : 1));
+    out.push({
+      part: node.part ?? (parent ? undefined : '1'),
+      ...(filename ? { filename } : {}),
+      contentType: type || 'application/octet-stream',
+      size,
+      // Pictures of the letter itself: inline, or referenced by Content-ID from the HTML of a multipart/related.
+      ...(disposition === 'inline' || (node.id && parent === 'multipart/related') ? { inline: true as const } : {}),
+    });
+  };
+  if (root) walk(root, '');
+  return out;
+}
+
+function findPart(node: MessageStructureObject | undefined, part: string): MessageStructureObject | undefined {
+  if (!node) return undefined;
+  if ((node.part ?? '1') === part && !String(node.type).toLowerCase().startsWith('multipart/')) return node;
+  for (const child of node.childNodes ?? []) {
+    const hit = findPart(child, part);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** Undo the part's Content-Transfer-Encoding. */
+export function decodeTransfer(raw: Buffer, encoding: string | undefined): Buffer {
+  switch (String(encoding ?? '').toLowerCase()) {
+    case 'base64':
+      return Buffer.from(raw.toString('latin1'), 'base64'); // whitespace and line breaks are skipped
+    case 'quoted-printable': {
+      const text = raw.toString('latin1').replace(/=\r?\n/g, '');
+      return Buffer.from(text.replace(/=([0-9A-Fa-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16))), 'latin1');
+    }
+    default:
+      return raw; // 7bit, 8bit, binary
+  }
 }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -192,7 +280,11 @@ export class ReadOnlyMailbox {
     const limits = this.cfg.limits;
     return this.withClient(async (client) => {
       await this.examine(client, folder);
-      const meta = await client.fetchOne(String(uid), { uid: true, flags: true, size: true, envelope: true }, { uid: true });
+      const meta = await client.fetchOne(
+        String(uid),
+        { uid: true, flags: true, size: true, envelope: true, bodyStructure: true },
+        { uid: true },
+      );
       if (!meta) return null;
 
       // BODY.PEEK[]<0.maxBytes>: never sets \Seen, never pulls huge attachments in full.
@@ -224,13 +316,38 @@ export class ReadOnlyMailbox {
         text,
         textTruncated,
         sourceTruncated,
-        // Listed only. Contents are never downloaded or returned.
-        attachments: parsed.attachments.map((a) => ({
-          filename: a.filename,
-          contentType: a.contentType,
-          size: a.size,
-        })),
+        // Listed here; get_attachment shows one (images as pictures, text files as text).
+        attachments: meta.bodyStructure
+          ? listAttachments(meta.bodyStructure)
+          : parsed.attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, size: a.size })),
       };
+    });
+  }
+
+  /**
+   * One attachment by its part number from get_message. Downloaded with BODY.PEEK[part] / BINARY.PEEK[part]
+   * (imapflow's download), so the message stays unread; capped at maxAttachmentBytes.
+   */
+  async getAttachment(folder: string, uid: number, part: string): Promise<AttachmentContent | null> {
+    if (!/^\d+(\.\d+)*$/.test(part)) throw new Error('part must look like "2" or "1.2" (from get_message attachments)');
+    const max = this.cfg.limits.maxAttachmentBytes;
+    return this.withClient(async (client) => {
+      await this.examine(client, folder);
+      const meta = await client.fetchOne(String(uid), { uid: true, bodyStructure: true }, { uid: true });
+      if (!meta) return null;
+      const info = listAttachments(meta.bodyStructure).find((a) => a.part === part);
+      if (!info) throw new Error(`Message ${uid} has no attachment with part "${part}" (see "attachments" in get_message)`);
+      if (info.size > max) throw new Error(`Attachment is too large to download (~${Math.round(info.size / 1048576)} MB, limit ${Math.round(max / 1048576)} MB)`);
+      // BODY.PEEK[part] as is, decoded here from our own BODYSTRUCTURE: imapflow's download() re-reads the
+      // part's MIME headers and gets nested parts (1.2.2) wrong on some servers. Capped like everything else.
+      const node = findPart(meta.bodyStructure, part);
+      const maxRaw = Math.ceil(max / 0.74) + 65536;
+      const msg = await client.fetchOne(String(uid), { uid: true, bodyParts: [{ key: part, start: 0, maxLength: maxRaw }] } as never, { uid: true });
+      const raw = msg ? (msg.bodyParts?.get(part) ?? [...(msg.bodyParts?.values() ?? [])][0]) : undefined;
+      if (!raw) throw new Error(`Could not download part "${part}" of message ${uid}`);
+      const bytes = decodeTransfer(raw, node?.encoding);
+      if (bytes.length > max) throw new Error(`Attachment is larger than the ${Math.round(max / 1048576)} MB limit`);
+      return { info, bytes };
     });
   }
 }

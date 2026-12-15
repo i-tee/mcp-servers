@@ -11,13 +11,14 @@ Node 22 + TypeScript + официальный `@modelcontextprotocol/sdk` (Strea
 |---|---|
 | `list_folders` | Список папок (имена уже декодированы из modified UTF-7, есть флаги `\Inbox`, `\Sent`, `\Junk`) |
 | `search_messages` | `folder`, `since`, `before` (YYYY-MM-DD), `from`, `subject`, `limit`. Всегда ограничено датой: без `since` ищет за `DEFAULT_SINCE_DAYS` дней. Свежие сверху |
-| `get_message` | `folder` + `uid`: заголовки и текст (HTML переводится в текст). Вложения только перечисляются: имя, тип, размер |
+| `get_message` | `folder` + `uid`: заголовки и текст (HTML переводится в текст). Вложения списком: `part`, имя, тип, примерный размер; `inline: true` – картинка внутри самого письма |
+| `get_attachment` | `folder` + `uid` + `part`: картинка (JPEG, PNG, GIF, WebP, HEIF, TIFF, BMP) приходит изображением до 1568 px, без EXIF; текстовый файл (txt, csv, ics, json, xml) – текстом. PDF, Office, архивы, аудио, видео не открываются, только имя и размер. До `MAX_ATTACHMENT_BYTES` (15 МБ) |
 
 ## Почему он правда read-only
 
-1. В коде нет «выполнить произвольную команду»: только три операции выше.
+1. В коде нет «выполнить произвольную команду»: только четыре операции выше.
 2. Папка открывается только через `EXAMINE` (`mailboxOpen(..., { readOnly: true })`), и сервер обязан ответить `[READ-ONLY]`, иначе запрос падает.
-3. Тело берётся через `BODY.PEEK[]<0.N>`: письмо не помечается прочитанным, огромные вложения не тянутся целиком.
+3. Тело берётся через `BODY.PEEK[]<0.N>`, вложение – через `BODY.PEEK[part]<0.N>`: письмо не помечается прочитанным, огромные вложения не тянутся целиком. Список вложений строится по `BODYSTRUCTURE`, поэтому видны и вложения за пределом `MAX_MESSAGE_BYTES`.
 4. **Guard на уровне протокола** (`src/readonly-guard.ts`): все команды ImapFlow проходят через `exec()`, мы его оборачиваем и до отправки в сокет режем всё, кроме allowlist (`LOGIN`, `LIST`, `EXAMINE`, `UID SEARCH`, `UID FETCH`, `LOGOUT` и т.п.). `SELECT`, `STORE`, `COPY`, `MOVE`, `EXPUNGE`, `APPEND`, `DELETE`, `CREATE` и `FETCH BODY[]` без `.PEEK` блокируются. Если библиотека когда-то переименует `exec()`, сервер откажется стартовать запрос (fail closed).
 5. Логирование IMAP выключено, в access-логе нет тел и query-строк.
 
@@ -95,4 +96,6 @@ e2e проходит весь OAuth-поток как Claude (401 → discovery 
 
 ## Конфиг
 
-Все переменные с комментариями в `.env.example`. Лимиты: `MAX_SEARCH_RESULTS` (50), `MAX_MESSAGE_BYTES` (5 МБ на письмо), `MAX_BODY_CHARS` (40 000 символов текста).
+Все переменные с комментариями в `.env.example`. Лимиты: `MAX_SEARCH_RESULTS` (50), `MAX_MESSAGE_BYTES` (5 МБ на письмо), `MAX_BODY_CHARS` (40 000 символов текста, и текстового вложения тоже), `MAX_ATTACHMENT_BYTES` (15 МБ на вложение для `get_attachment`).
+
+Картинки перекодирует `src/image.ts` (sharp), тот же файл, что в `telegram-mcp`.

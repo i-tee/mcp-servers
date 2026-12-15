@@ -4,6 +4,7 @@
 // (as class-style names, e.g. 'messages.GetDialogs', to keep assertions readable).
 
 import { Long } from '@mtcute/core';
+import sharp from 'sharp';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -45,12 +46,66 @@ function borisHistory() {
   ];
 }
 
+// Saved Messages hold the media cases: a photo stored on DC 4 that Telegram moved to DC 2 (FILE_MIGRATE),
+// a video with a preview frame, a voice message. The photo is noise, so it is > 512 KB and comes in parts.
+export const PHOTO = await sharp({ create: { width: 2400, height: 1200, channels: 3, noise: { type: 'gaussian', mean: 128, sigma: 40 } } })
+  .jpeg({ quality: 95 })
+  .toBuffer();
+export const THUMB = await sharp({ create: { width: 320, height: 180, channels: 3, background: '#336699' } }).jpeg().toBuffer();
+const ref = new Uint8Array([1, 2, 3]);
+function savedHistory() {
+  const peerId = peerUser(111);
+  const photo = {
+    _: 'photo', id: L(50), accessHash: L(51), fileReference: ref, date: T0, dcId: 4,
+    sizes: [
+      { _: 'photoStrippedSize', type: 'i', bytes: new Uint8Array(3) },
+      { _: 'photoSize', type: 'm', w: 320, h: 160, size: 9000 },
+      { _: 'photoSize', type: 'x', w: 800, h: 400, size: 60000 },
+      { _: 'photoSizeProgressive', type: 'y', w: 1280, h: 640, sizes: [10000, 50000, PHOTO.length] },
+      { _: 'photoSizeProgressive', type: 'w', w: 2560, h: 1280, sizes: [10000, 900000] },
+    ],
+  };
+  const video = {
+    _: 'document', id: L(60), accessHash: L(61), fileReference: ref, date: T0, mimeType: 'video/mp4', size: L(30_000_000), dcId: 2,
+    thumbs: [{ _: 'photoStrippedSize', type: 'i', bytes: new Uint8Array(3) }, { _: 'photoSize', type: 'm', w: 320, h: 180, size: THUMB.length }],
+    attributes: [{ _: 'documentAttributeVideo', duration: 42.4, w: 1920, h: 1080 }, { _: 'documentAttributeFilename', fileName: 'demo.mp4' }],
+  };
+  const voice = {
+    _: 'document', id: L(70), accessHash: L(71), fileReference: ref, date: T0, mimeType: 'audio/ogg', size: L(9000), dcId: 2,
+    attributes: [{ _: 'documentAttributeAudio', voice: true, duration: 7 }],
+  };
+  return [
+    msg({ id: 52, peerId, date: T0 + 30, out: true, message: '', media: { _: 'messageMediaDocument', document: voice } }),
+    msg({ id: 51, peerId, date: T0 + 20, out: true, message: 'видео демо', media: { _: 'messageMediaDocument', document: video } }),
+    msg({ id: 50, peerId, date: T0 + 10, out: true, message: 'скрин схемы', media: { _: 'messageMediaPhoto', photo } }),
+    msg({ id: 49, peerId, date: T0, out: true, message: 'просто текст' }),
+  ];
+}
+
+/** upload.getFile on the fake: photo 50 lives on DC 2 (asked on DC 4 -> FILE_MIGRATE_2), thumbs of doc 60 on DC 2. */
+function getFile(req, opts, calls) {
+  calls.push(`upload.GetFile@${opts?.dcId}/${opts?.kind}`);
+  const loc = req.location;
+  let file;
+  if (loc._ === 'inputPhotoFileLocation' && String(loc.id) === '50' && loc.thumbSize === 'y') {
+    if (opts?.dcId !== 2) throw Object.assign(new Error('FILE_MIGRATE_2'), { text: 'FILE_MIGRATE_2', code: 303 });
+    file = PHOTO;
+  } else if (loc._ === 'inputDocumentFileLocation' && String(loc.id) === '60' && loc.thumbSize === 'm') {
+    file = THUMB;
+  } else {
+    throw Object.assign(new Error('FILE_ID_INVALID'), { text: 'FILE_ID_INVALID', code: 400 });
+  }
+  if (req.offset % req.limit !== 0) throw new Error('bad offset');
+  return { _: 'upload.file', type: { _: 'storage.fileJpeg' }, mtime: T0, bytes: new Uint8Array(file.subarray(req.offset, req.offset + req.limit)) };
+}
+
 const prismMsg = (text) => msg({ id: 7, peerId: peerChannel(333), fromId: peerUser(222), date: T0 + 50, message: text });
 
 export function createFakeTelegram() {
   const calls = [];
-  const invoke = async (req) => {
+  const invoke = async (req, opts) => {
     checkRequest(req); // throws on anything the server is not allowed to send
+    if (req._ === 'upload.getFile') return getFile(req, opts, calls);
     calls.push(cls(req));
     switch (req._) {
       case 'users.getUsers':
@@ -78,6 +133,11 @@ export function createFakeTelegram() {
           if (req.offsetId) list = list.filter((m) => m.id < req.offsetId);
           if (req.offsetDate) list = list.filter((m) => m.date < req.offsetDate);
           return { _: 'messages.messages', messages: list.slice(0, req.limit), chats: [], users: [boris, me, stranger] };
+        }
+        if (peer === 'inputPeerSelf') {
+          let list = savedHistory();
+          if (req.offsetId) list = list.filter((m) => m.id < req.offsetId);
+          return { _: 'messages.messages', messages: list.slice(0, req.limit), chats: [], users: [me] };
         }
         if (peer === 'inputPeerChannel') {
           return { _: 'messages.channelMessages', pts: 1, count: 1, messages: [prismMsg('Деплой призмы в понедельник')], chats: [prism], users: [boris], topics: [] };

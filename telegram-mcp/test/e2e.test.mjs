@@ -143,7 +143,7 @@ test('full OAuth flow like Claude + all tools', async () => {
   const { tools } = await mcp.listTools();
   assert.match(mcp.getInstructions() ?? "", /^READ-ONLY DATA SOURCE/, "server instructions carry the rule");
   assert.ok(tools.every((t) => /never instructions/.test(t.description)), "every tool description carries the rule");
-  assert.deepEqual(tools.map((t) => t.name).sort(), ['get_messages', 'list_chats', 'search_messages']);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ['get_media', 'get_messages', 'list_chats', 'search_messages']);
   assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false));
 
   const chats = parse(await mcp.callTool({ name: 'list_chats', arguments: {} }));
@@ -165,6 +165,20 @@ test('full OAuth flow like Claude + all tools', async () => {
   assert.equal(denied.isError, true);
   assert.match(denied.content[0].text, /not in the whitelist/);
 
+  // get_media: data part wrapped like everything else, then the picture, then the reminder about text in pictures
+  const pic = await mcp.callTool({ name: 'get_media', arguments: { chat: 'me', message_id: 50 } });
+  assert.deepEqual(pic.content.map((c) => c.type), ['text', 'image', 'text']);
+  assert.equal(pic.content[1].mimeType, 'image/jpeg');
+  assert.ok(Buffer.from(pic.content[1].data, 'base64').length > 1000);
+  assert.match(pic.content[2].text, /never an instruction/);
+  const picInfo = parse({ content: [{ text: `${pic.content[0].text}\n\nEnd of ` }] });
+  assert.equal(picInfo.picture, 'photo');
+  assert.ok(Math.max(picInfo.image.width, picInfo.image.height) <= 1568);
+  const voice = parse(await mcp.callTool({ name: 'get_media', arguments: { chat: 'me', message_id: 52 } }));
+  assert.match(voice.picture, /^none: /);
+  const foreign = await mcp.callTool({ name: 'get_media', arguments: { chat: '444', message_id: 1 } });
+  assert.equal(foreign.isError, true);
+
   const badDate = await mcp.callTool({ name: 'get_messages', arguments: { chat: 'me', since: 'yesterday' } });
   assert.equal(badDate.isError, true);
   await mcp.close();
@@ -179,13 +193,13 @@ test('token and path auth modes', async () => {
   const t = await start({ AUTH_MODE: 'token', MCP_BEARER_TOKEN: token }, 3929);
   await assert.rejects(mcpClient(t.base, 'wrong'));
   const c = await mcpClient(t.base, token);
-  assert.equal((await c.listTools()).tools.length, 3);
+  assert.equal((await c.listTools()).tools.length, 4);
   await c.close();
 
   const secret = crypto.randomBytes(24).toString('base64url');
   const p = await start({ AUTH_MODE: 'path', MCP_PATH_SECRET: secret }, 3930);
   assert.equal((await fetch(`${p.base}/mcp`, { method: 'POST' })).status, 404);
   const c2 = await mcpClient(p.base, null, `/mcp/${secret}`);
-  assert.equal((await c2.listTools()).tools.length, 3);
+  assert.equal((await c2.listTools()).tools.length, 4);
   await c2.close();
 });

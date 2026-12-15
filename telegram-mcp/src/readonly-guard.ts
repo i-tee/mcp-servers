@@ -12,8 +12,14 @@
 //
 // Notably absent (blocked): messages.readHistory / channels.readHistory / readMentions / readReactions
 // (would mark messages as read), every send*/edit*/delete*/forward*, account.* (incl. updateStatus),
-// auth.* (incl. resetAuthorizations, exportAuthorization), contacts.* except resolveUsername,
-// messages.searchGlobal (would see chats outside the whitelist), upload.* (no media download).
+// auth.* (incl. resetAuthorizations) except the export/import pair below, contacts.* except resolveUsername,
+// messages.searchGlobal (would see chats outside the whitelist), upload.* except getFile.
+//
+// Media download (get_media, since 0.3.0) needs three methods, each also checked by its arguments:
+//   upload.getFile             reading a photo/document by its location, at most 1 MB per request;
+//   auth.exportAuthorization   when the file is on another Telegram DC, mtcute asks the home DC for a one-time
+//   auth.importAuthorization   token and hands it to that DC. Same account, same session, no new device.
+// Which messages' media can be downloaded is decided by the reader (only whitelisted chats).
 //
 // The login CLI (src/login.ts) does NOT install this guard, because signing in needs auth.* calls.
 // The server and the list-chats CLI always do.
@@ -41,7 +47,31 @@ export const ALLOWED_METHODS: ReadonlySet<string> = new Set([
   'users.getUsers',
   'messages.getChats',
   'channels.getChannels',
+  // Media download, see the header
+  'upload.getFile',
+  'auth.exportAuthorization',
+  'auth.importAuthorization',
 ]);
+
+const FILE_LOCATIONS = new Set(['inputPhotoFileLocation', 'inputDocumentFileLocation']);
+const isDc = (v: unknown) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 5;
+
+/** Argument checks for the methods that are not plain reads of the chat list or history. */
+function checkArguments(name: string, r: Record<string, unknown>): void {
+  switch (name) {
+    case 'upload.getFile': {
+      const loc = r.location as { _?: unknown } | undefined;
+      if (!loc || !FILE_LOCATIONS.has(String(loc._))) throw new ReadOnlyViolation(`${name} of ${String(loc?._)}`);
+      if (!(Number.isInteger(r.limit) && (r.limit as number) > 0 && (r.limit as number) <= 1048576)) {
+        throw new ReadOnlyViolation(`${name} with limit ${String(r.limit)}`);
+      }
+      return;
+    }
+    case 'auth.exportAuthorization':
+      if (!isDc(r.dcId)) throw new ReadOnlyViolation(`${name} to dc ${String(r.dcId)}`);
+      return;
+  }
+}
 
 export class ReadOnlyViolation extends Error {
   constructor(what: string) {
@@ -56,6 +86,7 @@ export function checkRequest(request: unknown): void {
   const name = r && typeof r === 'object' && typeof r._ === 'string' ? r._ : undefined;
   if (!name) throw new ReadOnlyViolation('unknown object');
   if (!ALLOWED_METHODS.has(name)) throw new ReadOnlyViolation(name);
+  checkArguments(name, r as Record<string, unknown>);
 }
 
 export function isAllowed(request: unknown): boolean {

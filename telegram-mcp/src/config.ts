@@ -46,6 +46,8 @@ export interface Limits {
   maxDialogScan: number;
   /** search_messages without "chat" searches at most this many chats (one request each). */
   maxSearchChats: number;
+  /** get_media downloads at most this many bytes of one file (photos are far smaller, this caps image files). */
+  maxMediaBytes?: number;
 }
 
 export interface Config {
@@ -170,6 +172,7 @@ export function loadLimits(): Limits {
     floodSleepMaxSec: int('TG_FLOOD_SLEEP_MAX_SEC', 10),
     maxDialogScan: int('TG_MAX_DIALOG_SCAN', 1000),
     maxSearchChats: Math.min(int('TG_MAX_SEARCH_CHATS', 30), 200),
+    maxMediaBytes: Math.min(int('TG_MAX_MEDIA_BYTES', 20 * 1024 * 1024), 50 * 1024 * 1024),
   };
 }
 

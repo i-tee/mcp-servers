@@ -9,16 +9,18 @@
 
 import { Long } from '@mtcute/core';
 import { DEFAULT_RECENT_TYPES, recentLimit, type ChatPolicy, type ChatType, type Limits } from './config.js';
+import { downloadMedia, planMedia, type MediaInvoker } from './media.js';
 import { richMessageText } from './rich-text.js';
 
 export type { ChatType };
 
 type AnyObj = Record<string, any>;
 
-/** The only thing the reader needs from the Telegram client: send one raw TL request. */
-export interface Invoker {
-  invoke(request: AnyObj): Promise<unknown>;
-}
+/** The only thing the reader needs from the Telegram client: send one raw TL request (media: on a given DC). */
+export type Invoker = MediaInvoker;
+
+/** Default for Limits.maxMediaBytes. */
+export const DEFAULT_MAX_MEDIA_BYTES = 15 * 1024 * 1024;
 
 export interface AllowedChat {
   /** Marked id as Telegram clients show it: user 123, basic group -456, channel/supergroup -100789. */
@@ -466,6 +468,44 @@ export class TelegramReader {
       has_more: hasMore,
       ...(hasMore ? { next_offset_id: all[all.length - 1]!.id } : {}),
     };
+  }
+
+  /**
+   * The picture of one message (photo, image file, or the preview frame of a video/GIF/file), as raw bytes.
+   * The message is fetched again with messages.GetHistory from the whitelisted chat itself, so only media of
+   * allowed chats can ever be downloaded, and the file reference is fresh.
+   */
+  async getMedia(args: { chat: string; messageId: number }) {
+    const chat = await this.findChat(args.chat);
+    const res = (await this.tg.invoke({
+      _: 'messages.getHistory',
+      peer: chat.inputPeer,
+      offsetId: args.messageId + 1, // history older than id+1, i.e. starting at id itself
+      offsetDate: 0,
+      addOffset: 0,
+      limit: 1,
+      maxId: 0,
+      minId: 0,
+      hash: ZERO,
+    })) as AnyObj;
+    const raw = ((res.messages ?? []) as AnyObj[]).find(
+      (m) => m.id === args.messageId && cls(m) === 'Message' && markedPeerId(m.peerId) === chat.id,
+    );
+    if (!raw) throw new Error(`No message ${args.messageId} in chat ${chat.id} (deleted, or a service message)`);
+    const formatted = this.format(chat, { ...res, messages: [raw] }, false)[0]!;
+    const info = {
+      chat: { id: chat.id, title: chat.title },
+      message_id: raw.id as number,
+      date: formatted.date,
+      from: formatted.from,
+      ...(formatted.text ? { caption: formatted.text } : {}),
+      ...(formatted.media ? { media: formatted.media } : {}),
+    };
+    const maxBytes = this.limits.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
+    const plan = planMedia(raw, maxBytes);
+    if (typeof plan === 'string') return { info: { ...info, picture: `none: ${plan}` } };
+    const bytes = await downloadMedia(this.tg, plan, maxBytes);
+    return { info: { ...info, picture: plan.shows }, bytes };
   }
 
   /** Full-text search with messages.Search, only inside whitelisted chats (never SearchGlobal). */

@@ -1,6 +1,6 @@
 {
   "name": "yandex-mail-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read-only remote MCP server for Yandex Mail (IMAP)",
   "type": "module",
   "private": true,
@@ -22,6 +22,7 @@
     "express-rate-limit": "^8.7.6",
     "imapflow": "^2.12.2",
     "mailparser": "^3.15.4",
+    "sharp": "^0.34.5",
     "zod": "^4.6.7"
   },
   "devDependencies": {

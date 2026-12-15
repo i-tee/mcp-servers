@@ -85,7 +85,7 @@ if (cfg.authMode === 'oauth') {
 
 // Stateless Streamable HTTP: a fresh MCP server + transport per request, no session state to leak or lose.
 async function handleMcp(req: Request, res: Response): Promise<void> {
-  const server = createMcpServer(mailbox, cfg.limits.maxSearchResults, cfg.limits.defaultSinceDays);
+  const server = createMcpServer(mailbox, cfg.limits.maxSearchResults, cfg.limits.defaultSinceDays, cfg.limits.maxBodyChars);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     void transport.close();

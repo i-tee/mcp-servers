@@ -35,9 +35,17 @@ const FORBIDDEN = [
   { _: 'account.updateStatus', offline: false },
   { _: 'account.updateProfile', about: 'pwned' },
   { _: 'auth.resetAuthorizations' },
-  { _: 'auth.exportAuthorization', dcId: 2 },
+  { _: 'auth.exportAuthorization', dcId: 99 },
   { _: 'contacts.getContacts', hash: Long.ZERO },
   { _: 'upload.getFile', location: { _: 'inputPeerPhotoFileLocation', peer: self, photoId: Long.fromNumber(1) }, offset: Long.ZERO, limit: 1024 },
+  // Media download is allowed only in its narrow form (see the allowed cases below)
+  { _: 'upload.getFile', location: { _: 'inputDocumentFileLocation', id: 1, accessHash: 1, fileReference: new Uint8Array(0), thumbSize: '' }, offset: 0, limit: 64 * 1048576 },
+  { _: 'upload.getFile', location: { _: 'inputSecureFileLocation', id: 1, accessHash: 1 }, offset: 0, limit: 1024 },
+  { _: 'upload.getWebFile', location: { _: 'inputWebFileLocation', url: 'https://x', accessHash: 1 }, offset: 0, limit: 1024 },
+  { _: 'upload.saveFilePart', fileId: Long.fromNumber(1), filePart: 0, bytes: new Uint8Array(1) },
+  { _: 'auth.exportLoginToken', apiId: 1, apiHash: 'x', exceptIds: [] },
+  { _: 'auth.acceptLoginToken', token: new Uint8Array(1) },
+  { _: 'auth.logOut' },
   // Wrappers are never allowed directly: mtcute adds them itself after the guard has checked the inner request.
   { _: 'invokeWithLayer', layer: 223, query: { _: 'messages.sendMessage', peer: self, message: 'x', randomId: Long.fromNumber(1) } },
   { _: 'invokeWithoutUpdates', query: history },
@@ -48,6 +56,11 @@ test('allowlist: read methods pass, everything else is blocked', () => {
   assert.doesNotThrow(() => checkRequest({ _: 'messages.search', peer: self, q: 'x', filter: { _: 'inputMessagesFilterEmpty' } }));
   assert.doesNotThrow(() => checkRequest({ _: 'contacts.resolveUsername', username: 'durov' }));
   assert.doesNotThrow(() => checkRequest({ _: 'help.getConfig' }));
+  const docLoc = { _: 'inputDocumentFileLocation', id: 1, accessHash: 1, fileReference: new Uint8Array(0), thumbSize: 'm' };
+  assert.doesNotThrow(() => checkRequest({ _: 'upload.getFile', location: docLoc, offset: 0, limit: 524288 }));
+  assert.doesNotThrow(() => checkRequest({ _: 'upload.getFile', location: { ...docLoc, _: 'inputPhotoFileLocation' }, offset: 0, limit: 524288 }));
+  assert.doesNotThrow(() => checkRequest({ _: 'auth.exportAuthorization', dcId: 4 }));
+  assert.doesNotThrow(() => checkRequest({ _: 'auth.importAuthorization', id: 1, bytes: new Uint8Array(1) }));
   for (const req of FORBIDDEN) assert.throws(() => checkRequest(req), /Read-only guard blocked/, req._);
   // Case and look-alike names do not pass: exact match only.
   for (const name of ['Messages.getHistory', 'messages.getHistory ', 'messages.gethistory', 'messages.getHistoryX']) {
@@ -55,7 +68,10 @@ test('allowlist: read methods pass, everything else is blocked', () => {
   }
   assert.throws(() => checkRequest(undefined), /Read-only guard/);
   assert.throws(() => checkRequest({ className: 'messages.GetHistory' }), /Read-only guard/, 'GramJS-style objects are not accepted');
-  assert.ok(![...ALLOWED_METHODS].some((m) => /^(auth|account|upload)\.|send|edit|delete|forward|read|searchGlobal/i.test(m)));
+  // auth.* and upload.* only for media download: exactly these three, nothing else from those namespaces.
+  const special = ['auth.exportAuthorization', 'auth.importAuthorization', 'upload.getFile'];
+  assert.deepEqual([...ALLOWED_METHODS].filter((m) => /^(auth|account|upload)\./.test(m)).sort(), special);
+  assert.ok(![...ALLOWED_METHODS].some((m) => /send|edit|delete|forward|read|searchGlobal|save/i.test(m)));
 });
 
 test('guard sits in the real SessionConnection.sendRpc, before serialization', async () => {

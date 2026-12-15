@@ -7,7 +7,7 @@ import { installReadOnlyGuard, readOnlyMiddleware } from './readonly-guard.js';
 import type { Invoker } from './telegram.js';
 
 /** Shows up in Telegram -> Settings -> Devices, so you can recognize and terminate it. */
-export const DEVICE = { deviceModel: 'Claude MCP (read-only)', systemVersion: 'Linux', appVersion: '0.2.0' };
+export const DEVICE = { deviceModel: 'Claude MCP (read-only)', systemVersion: 'Linux', appVersion: '0.3.0' };
 
 /** mtcute log levels: 0 off, 1 error, 2 warn, 3 info. Errors only: info would include DCs and method names. */
 const LOG_ERRORS_ONLY = 1;
@@ -62,5 +62,6 @@ export async function isAuthorized(client: TelegramClient): Promise<boolean> {
 
 /** Adapter for TelegramReader: one raw TL request through the guarded client. */
 export function invoker(client: TelegramClient): Invoker {
-  return { invoke: (request) => client.call(request as never) as Promise<unknown> };
+  // opts (dcId, kind) only for file downloads: mtcute routes them to the file's DC and connection pool.
+  return { invoke: (request, opts) => client.call(request as never, opts as never) as Promise<unknown> };
 }

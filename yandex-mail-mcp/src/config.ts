@@ -61,6 +61,8 @@ export interface Config {
     maxSearchResults: number;
     maxMessageBytes: number;
     maxBodyChars: number;
+    /** get_attachment downloads at most this many (decoded) bytes of one attachment. */
+    maxAttachmentBytes: number;
   };
 }
 
@@ -97,6 +99,7 @@ export function loadConfig(): Config {
       maxSearchResults: int('MAX_SEARCH_RESULTS', 50),
       maxMessageBytes: int('MAX_MESSAGE_BYTES', 5 * 1024 * 1024),
       maxBodyChars: int('MAX_BODY_CHARS', 40_000),
+      maxAttachmentBytes: Math.min(int('MAX_ATTACHMENT_BYTES', 15 * 1024 * 1024), 50 * 1024 * 1024),
     },
   };
 
