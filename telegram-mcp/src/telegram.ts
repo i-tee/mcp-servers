@@ -11,6 +11,7 @@ import { Long } from '@mtcute/core';
 import { DEFAULT_RECENT_TYPES, recentLimit, type ChatPolicy, type ChatType, type Limits } from './config.js';
 import { downloadMedia, planMedia, type MediaInvoker } from './media.js';
 import { richMessageText } from './rich-text.js';
+import { describeVoice, type VoiceTranscriber } from './voice.js';
 
 export type { ChatType };
 
@@ -274,6 +275,7 @@ export class TelegramReader {
     allowed: string[],
     private readonly limits: Limits,
     policy: Partial<ChatPolicy> = {},
+    private readonly voice?: VoiceTranscriber,
   ) {
     this.recent = recentLimit(allowed);
     this.explicit = allowed.filter((a) => !a.toLowerCase().startsWith('recent:'));
@@ -476,6 +478,25 @@ export class TelegramReader {
    * allowed chats can ever be downloaded, and the file reference is fresh.
    */
   async getMedia(args: { chat: string; messageId: number }) {
+    const { raw, info } = await this.fetchOne(args);
+    const maxBytes = this.limits.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
+    const plan = planMedia(raw, maxBytes);
+    if (typeof plan === 'string') return { info: { ...info, picture: `none: ${plan}` } };
+    const bytes = await downloadMedia(this.tg, plan, maxBytes);
+    return { info: { ...info, picture: plan.shows }, bytes };
+  }
+
+  /** Text of a voice message, video message or audio file (see voice.ts). Only from whitelisted chats. */
+  async getVoiceText(args: { chat: string; messageId: number }) {
+    const { chat, raw, info } = await this.fetchOne(args);
+    const v = describeVoice(raw);
+    const about = typeof v === 'string' ? {} : { recording: v.kind, duration_sec: v.duration };
+    if (!this.voice) return { ...info, ...about, status: 'failed', error: 'voice transcription is not set up on this server' };
+    return { ...info, ...about, ...(await this.voice.transcribe(chat.id, chat.inputPeer, raw)) };
+  }
+
+  /** One message of a whitelisted chat, read again with messages.GetHistory (fresh file reference). */
+  private async fetchOne(args: { chat: string; messageId: number }) {
     const chat = await this.findChat(args.chat);
     const res = (await this.tg.invoke({
       _: 'messages.getHistory',
@@ -501,11 +522,7 @@ export class TelegramReader {
       ...(formatted.text ? { caption: formatted.text } : {}),
       ...(formatted.media ? { media: formatted.media } : {}),
     };
-    const maxBytes = this.limits.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
-    const plan = planMedia(raw, maxBytes);
-    if (typeof plan === 'string') return { info: { ...info, picture: `none: ${plan}` } };
-    const bytes = await downloadMedia(this.tg, plan, maxBytes);
-    return { info: { ...info, picture: plan.shows }, bytes };
+    return { chat, raw, info };
   }
 
   /** Full-text search with messages.Search, only inside whitelisted chats (never SearchGlobal). */

@@ -7,7 +7,7 @@ import { installReadOnlyGuard, readOnlyMiddleware } from './readonly-guard.js';
 import type { Invoker } from './telegram.js';
 
 /** Shows up in Telegram -> Settings -> Devices, so you can recognize and terminate it. */
-export const DEVICE = { deviceModel: 'Claude MCP (read-only)', systemVersion: 'Linux', appVersion: '0.3.0' };
+export const DEVICE = { deviceModel: 'Claude MCP (read-only)', systemVersion: 'Linux', appVersion: '0.4.0' };
 
 /** mtcute log levels: 0 off, 1 error, 2 warn, 3 info. Errors only: info would include DCs and method names. */
 const LOG_ERRORS_ONLY = 1;

@@ -53,6 +53,7 @@ export const PHOTO = await sharp({ create: { width: 2400, height: 1200, channels
   .toBuffer();
 export const THUMB = await sharp({ create: { width: 320, height: 180, channels: 3, background: '#336699' } }).jpeg().toBuffer();
 const ref = new Uint8Array([1, 2, 3]);
+export const VOICE_OGG = Buffer.from('OggS fake opus voice');
 function savedHistory() {
   const peerId = peerUser(111);
   const photo = {
@@ -92,6 +93,8 @@ function getFile(req, opts, calls) {
     file = PHOTO;
   } else if (loc._ === 'inputDocumentFileLocation' && String(loc.id) === '60' && loc.thumbSize === 'm') {
     file = THUMB;
+  } else if (loc._ === 'inputDocumentFileLocation' && (String(loc.id) === '70' || String(loc.id) === '60') && loc.thumbSize === '') {
+    file = VOICE_OGG;
   } else {
     throw Object.assign(new Error('FILE_ID_INVALID'), { text: 'FILE_ID_INVALID', code: 400 });
   }
@@ -103,9 +106,20 @@ const prismMsg = (text) => msg({ id: 7, peerId: peerChannel(333), fromId: peerUs
 
 export function createFakeTelegram() {
   const calls = [];
+  const transcribeCalls = new Map();
   const invoke = async (req, opts) => {
     checkRequest(req); // throws on anything the server is not allowed to send
     if (req._ === 'upload.getFile') return getFile(req, opts, calls);
+    if (req._ === 'messages.transcribeAudio') {
+      // Telegram answers "pending" with a partial text first, the full text on a later call.
+      calls.push(`messages.TranscribeAudio:${req.msgId}`);
+      if (req.msgId !== 52) throw Object.assign(new Error('TRANSCRIPTION_FAILED'), { text: 'TRANSCRIPTION_FAILED', code: 400 });
+      const n = (transcribeCalls.get(req.msgId) ?? 0) + 1;
+      transcribeCalls.set(req.msgId, n);
+      return n < 2
+        ? { _: 'messages.transcribedAudio', pending: true, transcriptionId: L(1), text: 'Привет, это' }
+        : { _: 'messages.transcribedAudio', transcriptionId: L(1), text: 'Привет, это голосовое для теста.' };
+    }
     calls.push(cls(req));
     switch (req._) {
       case 'users.getUsers':

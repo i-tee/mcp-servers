@@ -51,6 +51,10 @@ export const ALLOWED_METHODS: ReadonlySet<string> = new Set([
   'upload.getFile',
   'auth.exportAuthorization',
   'auth.importAuthorization',
+  // Voice to text (get_voice_text, since 0.4.0): Telegram's own speech recognition of one message, visible only
+  // to this account. Telegram marks the message as listened when transcribing, so voice.ts calls it only for
+  // messages already listened to (mediaUnread not set). readMessageContents itself stays blocked.
+  'messages.transcribeAudio',
 ]);
 
 const FILE_LOCATIONS = new Set(['inputPhotoFileLocation', 'inputDocumentFileLocation']);

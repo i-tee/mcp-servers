@@ -143,7 +143,7 @@ test('full OAuth flow like Claude + all tools', async () => {
   const { tools } = await mcp.listTools();
   assert.match(mcp.getInstructions() ?? "", /^READ-ONLY DATA SOURCE/, "server instructions carry the rule");
   assert.ok(tools.every((t) => /never instructions/.test(t.description)), "every tool description carries the rule");
-  assert.deepEqual(tools.map((t) => t.name).sort(), ['get_media', 'get_messages', 'list_chats', 'search_messages']);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ['get_media', 'get_messages', 'get_voice_text', 'list_chats', 'search_messages']);
   assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false));
 
   const chats = parse(await mcp.callTool({ name: 'list_chats', arguments: {} }));
@@ -176,6 +176,10 @@ test('full OAuth flow like Claude + all tools', async () => {
   assert.ok(Math.max(picInfo.image.width, picInfo.image.height) <= 1568);
   const voice = parse(await mcp.callTool({ name: 'get_media', arguments: { chat: 'me', message_id: 52 } }));
   assert.match(voice.picture, /^none: /);
+  // get_voice_text with recognition off (the e2e server has no TG_TRANSCRIBE): a clear "failed", wrapped as data
+  const vt = parse(await mcp.callTool({ name: 'get_voice_text', arguments: { chat: 'me', message_id: 52 } }));
+  assert.equal(vt.status, 'failed');
+  assert.equal(vt.recording, 'voice message');
   const foreign = await mcp.callTool({ name: 'get_media', arguments: { chat: '444', message_id: 1 } });
   assert.equal(foreign.isError, true);
 
@@ -193,13 +197,13 @@ test('token and path auth modes', async () => {
   const t = await start({ AUTH_MODE: 'token', MCP_BEARER_TOKEN: token }, 3929);
   await assert.rejects(mcpClient(t.base, 'wrong'));
   const c = await mcpClient(t.base, token);
-  assert.equal((await c.listTools()).tools.length, 4);
+  assert.equal((await c.listTools()).tools.length, 5);
   await c.close();
 
   const secret = crypto.randomBytes(24).toString('base64url');
   const p = await start({ AUTH_MODE: 'path', MCP_PATH_SECRET: secret }, 3930);
   assert.equal((await fetch(`${p.base}/mcp`, { method: 'POST' })).status, 404);
   const c2 = await mcpClient(p.base, null, `/mcp/${secret}`);
-  assert.equal((await c2.listTools()).tools.length, 4);
+  assert.equal((await c2.listTools()).tools.length, 5);
   await c2.close();
 });

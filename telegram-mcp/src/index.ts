@@ -2,6 +2,7 @@
 import { loadConfig } from './config.js';
 import { createGuardedClient, invoker, isAuthorized } from './client.js';
 import { TelegramReader } from './telegram.js';
+import { VoiceTranscriber } from './voice.js';
 import { createApp } from './app.js';
 
 const cfg = loadConfig();
@@ -13,7 +14,9 @@ if (!(await isAuthorized(client))) {
   process.exit(1);
 }
 
-const reader = new TelegramReader(invoker(client), cfg.telegram.allowedChats, cfg.limits, cfg.telegram);
+const voice = new VoiceTranscriber(invoker(client), cfg.voice);
+console.log(`telegram: voice to text: ${cfg.voice.methods.join(' -> ') || 'off'}`);
+const reader = new TelegramReader(invoker(client), cfg.telegram.allowedChats, cfg.limits, cfg.telegram, voice);
 // Counts only: chat titles are personal data and stay out of the logs.
 const { chats, not_found } = await reader.listChats();
 console.log(`telegram: ${chats.length} whitelisted chat(s) resolved, ${not_found.length} not found`);

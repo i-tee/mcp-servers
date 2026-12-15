@@ -46,6 +46,8 @@ const FORBIDDEN = [
   { _: 'auth.exportLoginToken', apiId: 1, apiHash: 'x', exceptIds: [] },
   { _: 'auth.acceptLoginToken', token: new Uint8Array(1) },
   { _: 'auth.logOut' },
+  { _: 'messages.readMessageContents', id: [1] },
+  { _: 'messages.rateTranscribedAudio', peer: self, msgId: 1, transcriptionId: Long.fromNumber(1), good: true },
   // Wrappers are never allowed directly: mtcute adds them itself after the guard has checked the inner request.
   { _: 'invokeWithLayer', layer: 223, query: { _: 'messages.sendMessage', peer: self, message: 'x', randomId: Long.fromNumber(1) } },
   { _: 'invokeWithoutUpdates', query: history },
@@ -70,6 +72,8 @@ test('allowlist: read methods pass, everything else is blocked', () => {
   assert.throws(() => checkRequest({ className: 'messages.GetHistory' }), /Read-only guard/, 'GramJS-style objects are not accepted');
   // auth.* and upload.* only for media download: exactly these three, nothing else from those namespaces.
   const special = ['auth.exportAuthorization', 'auth.importAuthorization', 'upload.getFile'];
+  assert.ok(ALLOWED_METHODS.has('messages.transcribeAudio'));
+  assert.ok(!ALLOWED_METHODS.has('messages.readMessageContents'), 'listening marks stay untouched');
   assert.deepEqual([...ALLOWED_METHODS].filter((m) => /^(auth|account|upload)\./.test(m)).sort(), special);
   assert.ok(![...ALLOWED_METHODS].some((m) => /send|edit|delete|forward|read|searchGlobal|save/i.test(m)));
 });

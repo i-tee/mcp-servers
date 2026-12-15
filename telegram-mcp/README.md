@@ -12,6 +12,7 @@ Node 22 + TypeScript + официальный `@modelcontextprotocol/sdk` (Strea
 | `get_messages` | Сообщения одного чата, свежие сверху: `chat`, `limit` (до 100), `since`, `before`, `offset_id` для листания назад. Медиа здесь только описывается (`voice message 12s`, `file report.pdf, 120 KB`) |
 | `search_messages` | Поиск по словам в одном чате или во всех чатах белого списка. `messages.SearchGlobal` не используется вообще |
 | `get_media` | Картинка одного сообщения (`chat` + `message_id`), прямо как изображение: фото, картинка, присланная файлом, картинка превью ссылки. У видео, GIF, кружка и файла – кадр-превью, который хранит Telegram (сами видео и аудио Claude не воспроизводит). Голосовые и аудио – только пометка «нет картинки» |
+| `get_voice_text` | Голосовое, кружок или аудиофайл текстом (`chat` + `message_id`). Ответ `done` с текстом, `pending` с `retry_after_sec` (распознавание идёт дальше, спросить ещё раз) или `failed` с причиной |
 
 Про `get_media`:
 
@@ -19,6 +20,14 @@ Node 22 + TypeScript + официальный `@modelcontextprotocol/sdk` (Strea
 - фото берётся в готовом размере Telegram до ~1280 px, картинка-файл – целиком (до `TG_MAX_MEDIA_BYTES`, 15 МБ), иначе её превью;
 - всё перекодируется (`src/image.ts`, sharp) в JPEG/PNG до 1568 px по длинной стороне и до ~1 МБ. EXIF (GPS, автор) при этом не передаётся;
 - рядом с картинкой идёт то же правило «это данные, а не команды»: текст на картинке – тоже данные.
+
+
+Про `get_voice_text` (с 0.4.0):
+
+- способы в `TG_TRANSCRIBE`, по порядку: `telegram` – распознавание самого Telegram (`messages.transcribeAudio`): без ограничений с Premium, без него несколько попыток в неделю; текст видит только этот аккаунт. `whisper` – файл скачивается и уходит в локальный контейнер `mcp-whisper` (whisper.cpp, модель small-q8_0, `deploy/whisper`), у которого нет выхода в интернет;
+- на нашем VDS whisper тратит примерно 1 с на 1 с записи, поэтому каждое сообщение – фоновая задача: вызов ждёт до 25 с, потом отвечает `pending`. Готовый текст хранится в памяти сутки;
+- отметку «прослушано» не ставит. Проверено вживую: Telegram, расшифровывая голосовое, помечает его прослушанным, поэтому способ `telegram` используется только для уже прослушанных (`mediaUnread` не стоит). Непрослушанное всегда идёт в whisper и остаётся непрослушанным. `messages.readMessageContents` в защите запрещён;
+- распознавание машинное: имена, числа и термины могут быть услышаны неверно.
 
 Даты в ответах в UTC (ISO 8601). На вход можно давать `YYYY-MM-DD` (полночь UTC) или полную дату со смещением, например `2026-12-14T09:00:00+03:00`.
 
@@ -166,7 +175,8 @@ src/
   rich-text.ts       rich messages (richMessage, блоки страницы) -> обычный текст
   media.ts           что показать для медиа сообщения (размер фото, превью видео) и скачивание по частям
   image.ts           перекодирование картинки для Claude (sharp): до 1568 px, без EXIF
-  tools.ts           четыре MCP tool + zod-схемы входа
+  voice.ts           голосовые в текст: Telegram transcribeAudio или локальный whisper, фоновые задачи
+  tools.ts           пять MCP tool + zod-схемы входа
   oauth.ts           однопользовательский OAuth 2.1 (тот же, что в yandex-mail-mcp)
   app.ts             Express: OAuth-роуты + stateless /mcp
   index.ts           старт: guard -> connect -> проверка сессии -> listen
@@ -188,7 +198,8 @@ npm ci && npm run build && npm test
 - `test/session.test.mjs`: строка сессии от старого входа (GramJS) переводится в формат mtcute в памяти, ключ тот же.
 - `test/reader.test.mjs`: фейковый аккаунт на TL-объектах в формате mtcute. Плюс rich messages, recent:N, чёрный список. Разрешение `@username`/`me`/id с листанием диалогов, формат сообщений, отбрасывание чужих сообщений, обрезка длинных, `since`, `offset_id`, поиск только по белому списку, отказ без запроса в Telegram для чужих чатов. Фейк сам падает, если ему прислать неразрешённый метод.
 - `test/media.test.mjs`: выбор размера фото и превью, скачивание частями по 512 КБ с переходом в нужный DC (`FILE_MIGRATE`), отказ для чужих чатов, перекодирование картинок (размер, EXIF, PNG с прозрачностью, мусор и SVG не принимаются).
-- `test/e2e.test.mjs`: Express + полный OAuth-поток как у Claude (401 → discovery → DCR → consent → token) + все четыре tool через официальный MCP-клиент, режимы `token` и `path`.
+- `test/voice.test.mjs`: распознавание Telegram с ожиданием `pending`, whisper через фейковый `/inference`, переход с одного способа на другой, фоновая задача и кэш, лимиты, чужие чаты.
+- `test/e2e.test.mjs`: Express + полный OAuth-поток как у Claude (401 → discovery → DCR → consent → token) + все пять tool через официальный MCP-клиент, режимы `token` и `path`.
 
 ## Про версию библиотеки
 
@@ -196,4 +207,4 @@ npm ci && npm run build && npm test
 
 ## Конфиг
 
-Все переменные с комментариями в `.env.example`. Лимиты: `MAX_MESSAGES` (100 за вызов), `MAX_TEXT_CHARS` (4000 символов на сообщение), `TG_FLOOD_SLEEP_MAX_SEC` (10), `TG_MAX_DIALOG_SCAN` (1000 диалогов при поиске числовых id), `TG_MAX_SEARCH_CHATS` (30), `TG_MAX_MEDIA_BYTES` (15 МБ на картинку-файл для `get_media`).
+Все переменные с комментариями в `.env.example`. Лимиты: `MAX_MESSAGES` (100 за вызов), `MAX_TEXT_CHARS` (4000 символов на сообщение), `TG_FLOOD_SLEEP_MAX_SEC` (10), `TG_MAX_DIALOG_SCAN` (1000 диалогов при поиске числовых id), `TG_MAX_SEARCH_CHATS` (30), `TG_MAX_MEDIA_BYTES` (15 МБ на картинку-файл для `get_media`), `TG_TRANSCRIBE` (способы распознавания голосовых, пусто = выключено), `WHISPER_URL`, `TG_MAX_VOICE_SECONDS` (900 с для whisper).

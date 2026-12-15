@@ -28,6 +28,8 @@ function bool(name: string, fallback: boolean): boolean {
   return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
 }
 
+import { VOICE_METHODS, type VoiceConfig, type VoiceMethod } from './voice.js';
+
 export type AuthMode = 'oauth' | 'token' | 'path';
 
 export interface TelegramApiConfig {
@@ -69,6 +71,27 @@ export interface Config {
     allowedChats: string[];
   } & ChatPolicy;
   limits: Limits;
+  voice: VoiceConfig;
+}
+
+/** TG_TRANSCRIBE: methods to turn voice messages into text, in order ("telegram,whisper", "whisper", or empty = off). */
+export function parseVoiceMethods(raw: string): VoiceMethod[] {
+  const list = raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  for (const m of list) {
+    if (!VOICE_METHODS.includes(m as VoiceMethod)) throw new Error(`TG_TRANSCRIBE: unknown method "${m}" (use telegram, whisper)`);
+  }
+  return [...new Set(list)] as VoiceMethod[];
+}
+
+export function loadVoiceConfig(): VoiceConfig {
+  const whisperUrl = opt('WHISPER_URL', 'http://whisper:8080');
+  if (!/^https?:\/\/[^/]+/.test(whisperUrl)) throw new Error('WHISPER_URL must be an http(s) URL');
+  return {
+    methods: parseVoiceMethods(opt('TG_TRANSCRIBE', '')),
+    whisperUrl,
+    maxSeconds: Math.min(int('TG_MAX_VOICE_SECONDS', 900), 3600),
+    maxBytes: 25 * 1024 * 1024,
+  };
 }
 
 export function loadTelegramApiConfig(): TelegramApiConfig {
@@ -212,6 +235,7 @@ export function loadConfig(): Config {
       ...loadChatPolicy(),
     },
     limits: loadLimits(),
+    voice: loadVoiceConfig(),
   };
 
   if (authMode === 'oauth') {

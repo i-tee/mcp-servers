@@ -5,6 +5,8 @@
 #   /opt/mcp/deploy/Caddyfile
 #   /opt/mcp/yandex-mail-mcp/.env        <- secrets, chmod 600, never in git
 #   /opt/mcp/telegram-mcp/.env           <- secrets, chmod 600, never in git
+#   /opt/mcp/telegram-mcp/.env.avicenna  <- second Telegram account, same rules
+#   /opt/mcp/deploy/whisper/Dockerfile   <- local speech recognition (built on the host)
 #
 #   cd /opt/mcp/deploy && docker compose up -d --build
 #
@@ -50,6 +52,7 @@ services:
       - "127.0.0.1:3918:3000"
     volumes:
       - telegram-oauth:/data
+    networks: [default, whisper]
 
   # Second Telegram account (work, Avicenna): the same image, its own session, whitelist,
   # owner password and OAuth store. A separate connector in Claude.
@@ -63,6 +66,20 @@ services:
       - "127.0.0.1:3919:3000"
     volumes:
       - telegram-avicenna-oauth:/data
+    networks: [default, whisper]
+
+  # Local speech recognition for get_voice_text (whisper.cpp, see whisper/Dockerfile). Reachable only from the
+  # two Telegram services over the internal "whisper" network: no published port, no internet access.
+  whisper:
+    <<: *hardening
+    build: ./whisper
+    image: mcp-whisper
+    container_name: mcp-whisper
+    tmpfs:
+      - /tmp:size=256m
+    mem_limit: 1536m
+    cpus: 1.8 # leaves room for the MCP servers while a long voice message is being recognized
+    networks: [whisper]
 
   # Host networking keeps the real client IP (needed for the Anthropic IP filter)
   # and lets Caddy reach 127.0.0.1:3917-3919. Needs ports 80 and 443 free on the host.
@@ -84,6 +101,11 @@ services:
     depends_on:
       - yandex-mail-mcp
       - telegram-mcp
+
+networks:
+  default: {}
+  whisper:
+    internal: true
 
 volumes:
   yandex-oauth:
