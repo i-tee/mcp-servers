@@ -44,3 +44,8 @@ tg-avicenna-mcp.xab.su {
 	import mcp_common
 	reverse_proxy 127.0.0.1:3919
 }
+
+mail-avicenna-mcp.xab.su {
+	import mcp_common
+	reverse_proxy 127.0.0.1:3920
+}

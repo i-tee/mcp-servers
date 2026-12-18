@@ -5,6 +5,7 @@
 #   /opt/mcp/deploy/Caddyfile
 #   /opt/mcp/yandex-mail-mcp/.env        <- secrets, chmod 600, never in git
 #   /opt/mcp/telegram-mcp/.env           <- secrets, chmod 600, never in git
+#   /opt/mcp/yandex-mail-mcp/.env.avicenna <- second mailbox (work), same rules
 #   /opt/mcp/telegram-mcp/.env.avicenna  <- second Telegram account, same rules
 #   /opt/mcp/deploy/whisper/Dockerfile   <- local speech recognition (built on the host)
 #
@@ -34,6 +35,7 @@ services:
   yandex-mail-mcp:
     <<: *hardening
     build: ../yandex-mail-mcp
+    image: mcp-yandex-mail-mcp
     container_name: mcp-yandex-mail
     env_file: ../yandex-mail-mcp/.env
     # Localhost only: the internet reaches it through Caddy.
@@ -41,6 +43,19 @@ services:
       - "127.0.0.1:3917:3000"
     volumes:
       - yandex-oauth:/data
+
+  # Second Yandex mailbox (work, Avicenna): the same image, its own app password, owner password and
+  # OAuth store. A separate connector in Claude.
+  yandex-mail-avicenna-mcp:
+    <<: *hardening
+    image: mcp-yandex-mail-mcp
+    pull_policy: never # built by the yandex-mail-mcp service above
+    container_name: mcp-yandex-mail-avicenna
+    env_file: ../yandex-mail-mcp/.env.avicenna
+    ports:
+      - "127.0.0.1:3920:3000"
+    volumes:
+      - yandex-avicenna-oauth:/data
 
   telegram-mcp:
     <<: *hardening
@@ -82,7 +97,7 @@ services:
     networks: [whisper]
 
   # Host networking keeps the real client IP (needed for the Anthropic IP filter)
-  # and lets Caddy reach 127.0.0.1:3917-3919. Needs ports 80 and 443 free on the host.
+  # and lets Caddy reach 127.0.0.1:3917-3920. Needs ports 80 and 443 free on the host.
   caddy:
     image: caddy:2
     container_name: mcp-caddy
@@ -109,6 +124,7 @@ networks:
 
 volumes:
   yandex-oauth:
+  yandex-avicenna-oauth:
   telegram-oauth:
   telegram-avicenna-oauth:
   caddy-data:
